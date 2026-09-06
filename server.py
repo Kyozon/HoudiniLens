@@ -1,0 +1,2310 @@
+import hou
+import json
+import threading
+import socket
+import time
+import requests
+import tempfile
+import traceback
+import os
+import shutil
+import sys
+import difflib
+from collections import deque
+from datetime import datetime, timezone
+try:
+    from PySide2 import QtWidgets, QtCore
+except ImportError:
+    from PySide6 import QtWidgets, QtCore
+import io
+from contextlib import redirect_stdout, redirect_stderr
+import base64 # Added for encoding
+
+# Imports for OPUS import
+import zipfile
+from urllib.parse import urlparse
+import uuid # For unique temp dirs and file processing
+from .houdinilens_contracts import failure, find_non_finite_numbers, paginate, success
+
+# --- NEW: Import render functions ---
+# try:
+from .HoudiniMCPRender import *
+# HMCPLib = HoudiniMCPRender # Alias for easier use
+print("HoudiniMCPRender module loaded successfully.")
+# except ImportError:
+#     HMCPLib = None
+#     print("Warning: HoudiniMCPRender.py not found or failed to import. Rendering tools will be unavailable.")
+# ----------------------------------
+
+# Info about the extension (optional metadata)
+EXTENSION_NAME = "HoudiniLens"
+EXTENSION_VERSION = (1, 0, 0)
+EXTENSION_DESCRIPTION = "Inspect, edit, validate, and review live Houdini sessions via MCP"
+
+class HoudiniMCPServer:
+    MAX_RETAINED_JOBS = 50
+
+    def __init__(self, host='localhost', port=None):
+        self.host = host
+        self.port = int(port if port is not None else os.getenv("HOUDINILENS_PORT", "9877"))
+        self.running = False
+        self.socket = None
+        self.client = None
+        self.status_socket = None
+        self.status_thread = None
+        self.status_running = False
+        self.buffer = b''  # Buffer for incomplete data
+        self.timer = None
+        self.jobs = {}
+        self.job_queue = deque()
+        self.active_job_id = None
+        self.job_lock = threading.RLock()
+
+    def start(self):
+        """Begin listening on the given port; sets up a QTimer to poll for data."""
+        self.running = True
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+        try:
+            self.socket.bind((self.host, self.port))
+            self.socket.listen(1)
+            self.socket.setblocking(False)
+            self._start_status_server()
+
+            # Create a timer in the main thread to process server events
+            self.timer = QtCore.QTimer()
+            self.timer.timeout.connect(self._process_server)
+            self.timer.start(100)  # 100ms interval
+
+            print(f"HoudiniLens server started on {self.host}:{self.port}")
+        except Exception as e:
+            print(f"Failed to start server: {str(e)}")
+            self.stop()
+
+    def stop(self):
+        """Stop listening; close sockets and timers."""
+        self.running = False
+        self.status_running = False
+        if self.timer:
+            self.timer.stop()
+            self.timer = None
+        if self.socket:
+            self.socket.close()
+        if self.client:
+            self.client.close()
+        if self.status_socket:
+            self.status_socket.close()
+        if (
+            self.status_thread
+            and self.status_thread.is_alive()
+            and self.status_thread is not threading.current_thread()
+        ):
+            self.status_thread.join(timeout=1.0)
+        self.socket = None
+        self.client = None
+        self.status_socket = None
+        self.status_thread = None
+        print("HoudiniLens server stopped")
+
+    def _start_status_server(self):
+        """Serve job status on a separate thread while Houdini's UI thread is busy."""
+        self.status_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.status_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.status_socket.bind((self.host, self.port + 1))
+        self.status_socket.listen(4)
+        self.status_socket.settimeout(0.25)
+        self.status_running = True
+        self.status_thread = threading.Thread(
+            target=self._status_server_loop,
+            name="HoudiniLensJobStatus",
+            daemon=True,
+        )
+        self.status_thread.start()
+        print(f"HoudiniLens job status server started on {self.host}:{self.port + 1}")
+
+    def _status_server_loop(self):
+        while self.status_running:
+            try:
+                client, _ = self.status_socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            client.settimeout(0.25)
+            buffer = b""
+            try:
+                while self.status_running:
+                    try:
+                        data = client.recv(8192)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    buffer += data
+                    try:
+                        command = json.loads(buffer.decode("utf-8"))
+                    except json.JSONDecodeError:
+                        continue
+                    buffer = b""
+                    response = self._execute_status_command(command)
+                    client.sendall(json.dumps(response, default=str).encode("utf-8"))
+            except (ConnectionError, OSError):
+                pass
+            finally:
+                client.close()
+
+    def _execute_status_command(self, command):
+        handlers = {
+            "get_job_status": self.get_job_status,
+            "get_job_result": self.get_job_result,
+            "cancel_job": self.cancel_job,
+            "list_jobs": self.list_jobs,
+        }
+        cmd_type = command.get("type")
+        handler = handlers.get(cmd_type)
+        if not handler:
+            return failure(
+                "unsupported_status_command",
+                f"The job status channel does not support: {cmd_type}",
+                origin="houdini.job_status",
+                details={"available_commands": sorted(handlers)},
+            )
+        try:
+            result = handler(**command.get("params", {}))
+            if isinstance(result, dict) and result.get("status") == "error":
+                return result
+            return success(result)
+        except Exception as exc:
+            return failure(
+                "status_command_failed",
+                str(exc),
+                origin="houdini.job_status",
+                details={"exception_type": type(exc).__name__},
+            )
+
+    def _process_server(self):
+        """
+        Timer callback to accept connections and process any incoming data.
+        This runs in the main Houdini thread to avoid concurrency issues.
+        """
+        if not self.running:
+            return
+
+        try:
+            # Accept new connections if we don't already have a client
+            if not self.client and self.socket:
+                try:
+                    self.client, address = self.socket.accept()
+                    self.client.setblocking(False)
+                    print(f"Connected to client: {address}")
+                except BlockingIOError:
+                    pass  # No connection waiting
+                except Exception as e:
+                    print(f"Error accepting connection: {str(e)}")
+
+            # Process data from existing client
+            if self.client:
+                try:
+                    data = self.client.recv(8192)
+                    if data:
+                        self.buffer += data
+                        try:
+                            # Attempt to parse JSON
+                            command = json.loads(self.buffer.decode('utf-8'))
+                            # If successful, clear the buffer and process
+                            self.buffer = b''
+                            response = self.execute_command(command)
+                            response_json = json.dumps(response, default=str)
+                            self.client.sendall(response_json.encode('utf-8'))
+                        except json.JSONDecodeError:
+                            # Incomplete data; keep appending to buffer
+                            pass
+                    else:
+                        # Connection closed by client
+                        print("Client disconnected")
+                        self.client.close()
+                        self.client = None
+                        self.buffer = b''
+                except BlockingIOError:
+                    pass  # No data available
+                except Exception as e:
+                    print(f"Error receiving data: {str(e)}")
+                    self.client.close()
+                    self.client = None
+                    self.buffer = b''
+
+            self._process_next_job()
+        except Exception as e:
+            print(f"Server error: {str(e)}")
+
+    # -------------------------------------------------------------------------
+    # Command Handling
+    # -------------------------------------------------------------------------
+
+    def execute_command(self, command):
+        """Entry point for executing a JSON command from the client."""
+        try:
+            return self._execute_command_internal(command)
+        except Exception as e:
+            print(f"Error executing command: {str(e)}")
+            traceback.print_exc()
+            return failure(
+                "command_failed",
+                str(e),
+                origin="houdini",
+                details={"exception_type": type(e).__name__},
+                suggestion="Inspect the target with discovery tools, correct the arguments, and retry.",
+            )
+
+    def _execute_command_internal(self, command):
+        """
+        Internal dispatcher that looks up 'cmd_type' from the JSON,
+        calls the relevant function, and returns a JSON-friendly dict.
+        """
+        cmd_type = command.get("type")
+        params = command.get("params", {})
+
+        # Always-available handlers
+        handlers = {
+            "get_scene_info": self.get_scene_info,
+            "get_current_context": self.get_current_context,
+            "get_selection": self.get_selection,
+            "get_network": self.get_network,
+            "create_node": self.create_node,
+            "modify_node": self.modify_node,
+            "delete_node": self.delete_node,
+            "get_node_info": self.get_node_info,
+            "set_parameters": self.set_parameters,
+            "connect_nodes": self.connect_nodes,
+            "layout_children": self.layout_children,
+            "layout_graph": self.layout_graph,
+            "set_flags": self.set_flags,
+            "execute_code": self.execute_code,
+            "set_material": self.set_material,
+            "get_asset_lib_status": self.get_asset_lib_status,
+            "import_opus_url": self.handle_import_opus_url,
+            # Add new render handlers
+            "render_single_view": self.handle_render_single_view,
+            "render_quad_view": self.handle_render_quad_view,
+            "render_specific_camera": self.handle_render_specific_camera,
+            "capture_viewport_screenshot": self.capture_viewport_screenshot,
+            "start_job": self.start_job,
+            "get_job_status": self.get_job_status,
+            "get_job_result": self.get_job_result,
+            "cancel_job": self.cancel_job,
+            "list_jobs": self.list_jobs,
+            "list_node_types": self.list_node_types,
+            "get_node_type_schema": self.get_node_type_schema,
+            "list_parameters": self.list_parameters,
+            "list_hdas": self.list_hdas,
+            "get_cook_diagnostics": self.get_cook_diagnostics,
+            "get_geometry_summary": self.get_geometry_summary,
+            "validate_node": self.validate_node,
+        }
+
+        # If user has toggled asset library usage
+        if getattr(hou.session, "houdinimcp_use_assetlib", False):
+            asset_handlers = {
+                "get_asset_categories": self.get_asset_categories,
+                "search_assets": self.search_assets,
+                "import_asset": self.import_asset,
+            }
+            handlers.update(asset_handlers)
+
+        handler = handlers.get(cmd_type)
+        if not handler:
+            return failure(
+                "unknown_command",
+                f"Unknown command type: {cmd_type}",
+                origin="houdini.dispatch",
+                details={"available_commands": sorted(handlers)},
+                suggestion="Use one of the commands listed in error.details.available_commands.",
+            )
+
+        print(f"Executing handler for {cmd_type}")
+        result = handler(**params)
+        print(f"Handler execution complete for {cmd_type}")
+        if isinstance(result, dict) and result.get("status") == "error":
+            return result
+        return success(result)
+
+    # -------------------------------------------------------------------------
+    # Long-running Jobs
+    # -------------------------------------------------------------------------
+
+    def _utc_now(self):
+        return datetime.now(timezone.utc).isoformat()
+
+    def _job_snapshot(self, job, include_result=False):
+        with self.job_lock:
+            snapshot = {
+                key: value
+                for key, value in job.items()
+                if key not in {"result", "error"}
+            }
+            snapshot["result_available"] = job.get("state") == "completed"
+            if job.get("error") is not None:
+                snapshot["error"] = job["error"]
+            if include_result and job.get("state") == "completed":
+                snapshot["result"] = job.get("result")
+            return snapshot
+
+    def _prune_jobs(self):
+        """Bound retained terminal job data, including potentially large image payloads."""
+        with self.job_lock:
+            excess = len(self.jobs) - self.MAX_RETAINED_JOBS
+            if excess <= 0:
+                return
+            terminal_jobs = sorted(
+                (
+                    job
+                    for job in self.jobs.values()
+                    if job["state"] in {"completed", "failed", "cancelled"}
+                ),
+                key=lambda item: item["updated_at"],
+            )
+            for job in terminal_jobs[:excess]:
+                self.jobs.pop(job["job_id"], None)
+
+    def start_job(self, operation, parameters=None):
+        """Queue a supported long-running Houdini operation and return immediately."""
+        operations = {
+            "render_single_view": self.handle_render_single_view,
+            "render_quad_view": self.handle_render_quad_view,
+            "render_specific_camera": self.handle_render_specific_camera,
+            "capture_viewport_screenshot": self.capture_viewport_screenshot,
+            "import_opus_url": self.handle_import_opus_url,
+        }
+        if operation not in operations:
+            raise ValueError(
+                f"Operation '{operation}' is not job-capable. "
+                f"Supported operations: {', '.join(sorted(operations))}"
+            )
+        if parameters is not None and not isinstance(parameters, dict):
+            raise ValueError("parameters must be a dictionary")
+
+        with self.job_lock:
+            self._prune_jobs()
+            now = self._utc_now()
+            job_id = uuid.uuid4().hex
+            self.jobs[job_id] = {
+                "job_id": job_id,
+                "operation": operation,
+                "parameters": parameters or {},
+                "state": "queued",
+                "progress": 0,
+                "message": "Queued for execution on Houdini's main thread.",
+                "created_at": now,
+                "updated_at": now,
+                "can_cancel": True,
+                "result": None,
+                "error": None,
+            }
+            self.job_queue.append(job_id)
+            return self._job_snapshot(self.jobs[job_id])
+
+    def _process_next_job(self):
+        with self.job_lock:
+            if self.active_job_id is not None:
+                return
+
+            job = None
+            while self.job_queue:
+                job_id = self.job_queue.popleft()
+                job = self.jobs.get(job_id)
+                if job and job["state"] == "queued":
+                    break
+                job = None
+            if job is None:
+                return
+
+            operations = {
+                "render_single_view": self.handle_render_single_view,
+                "render_quad_view": self.handle_render_quad_view,
+                "render_specific_camera": self.handle_render_specific_camera,
+                "capture_viewport_screenshot": self.capture_viewport_screenshot,
+                "import_opus_url": self.handle_import_opus_url,
+            }
+            self.active_job_id = job_id
+            job.update({
+                "state": "running",
+                "progress": 10,
+                "message": "Executing in Houdini.",
+                "updated_at": self._utc_now(),
+                "can_cancel": False,
+            })
+            operation = operations[job["operation"]]
+            parameters = dict(job["parameters"])
+
+        try:
+            result = operation(**parameters)
+            with self.job_lock:
+                if isinstance(result, dict) and result.get("status") == "error":
+                    job.update({
+                        "state": "failed",
+                        "progress": 100,
+                        "message": "Houdini operation failed.",
+                        "error": result.get("error") or result,
+                    })
+                else:
+                    job.update({
+                        "state": "completed",
+                        "progress": 100,
+                        "message": "Completed successfully.",
+                        "result": result,
+                    })
+        except Exception as exc:
+            with self.job_lock:
+                job.update({
+                    "state": "failed",
+                    "progress": 100,
+                    "message": "Houdini operation failed.",
+                    "error": {
+                        "code": "job_failed",
+                        "message": str(exc),
+                        "origin": f"houdini.job.{job['operation']}",
+                        "retryable": False,
+                        "details": {"exception_type": type(exc).__name__},
+                    },
+                })
+            traceback.print_exc()
+        finally:
+            with self.job_lock:
+                job["updated_at"] = self._utc_now()
+                self.active_job_id = None
+                self._prune_jobs()
+
+    def get_job_status(self, job_id):
+        with self.job_lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise ValueError(f"Job not found: {job_id}")
+            return self._job_snapshot(job)
+
+    def get_job_result(self, job_id):
+        with self.job_lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise ValueError(f"Job not found: {job_id}")
+            if job["state"] == "failed":
+                return {"status": "error", "error": job["error"]}
+            if job["state"] == "cancelled":
+                return failure(
+                    "job_cancelled",
+                    f"Job {job_id} was cancelled and has no result.",
+                    origin="houdini.jobs",
+                    retryable=False,
+                    suggestion="Start a new job if the operation is still needed.",
+                )
+            if job["state"] != "completed":
+                return failure(
+                    "job_not_complete",
+                    f"Job {job_id} is currently {job['state']}.",
+                    origin="houdini.jobs",
+                    retryable=True,
+                    suggestion="Poll get_job_status and request the result after completion.",
+                )
+            return self._job_snapshot(job, include_result=True)
+
+    def cancel_job(self, job_id):
+        with self.job_lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise ValueError(f"Job not found: {job_id}")
+            if job["state"] == "queued":
+                job.update({
+                    "state": "cancelled",
+                    "progress": 100,
+                    "message": "Cancelled before execution.",
+                    "updated_at": self._utc_now(),
+                    "can_cancel": False,
+                })
+                snapshot = self._job_snapshot(job)
+                self._prune_jobs()
+                return snapshot
+            if job["state"] == "running":
+                raise RuntimeError(
+                    "This Houdini operation is already running on the main thread and cannot be interrupted safely."
+                )
+            return self._job_snapshot(job)
+
+    def list_jobs(self, state=None, offset=0, limit=50):
+        with self.job_lock:
+            jobs = [self._job_snapshot(job) for job in self.jobs.values()]
+            if state:
+                jobs = [job for job in jobs if job["state"] == state]
+            jobs.sort(key=lambda job: job["created_at"], reverse=True)
+            return paginate(jobs, offset=offset, limit=limit, maximum_limit=200)
+
+    # -------------------------------------------------------------------------
+    # Basic Info & Node Operations
+    # -------------------------------------------------------------------------
+
+    def get_asset_lib_status(self):
+        """Checks if the user toggled asset library usage in hou.session."""
+        use_assetlib = getattr(hou.session, "houdinimcp_use_assetlib", False)
+        msg = ("Asset library usage is enabled."
+               if use_assetlib
+               else "Asset library usage is disabled.")
+        return {"enabled": use_assetlib, "message": msg}
+
+    # -------------------------------------------------------------------------
+    # Houdini Reflection and Discovery
+    # -------------------------------------------------------------------------
+
+    def _enum_name(self, value):
+        if value is None:
+            return None
+        name = getattr(value, "name", None)
+        return name() if callable(name) else str(value)
+
+    def _json_value(self, value):
+        try:
+            json.dumps(value)
+            return value
+        except (TypeError, ValueError):
+            if isinstance(value, tuple):
+                return [self._json_value(item) for item in value]
+            return str(value)
+
+    def _safe_call(self, target, method_name, default=None):
+        method = getattr(target, method_name, None)
+        if not callable(method):
+            return default
+        try:
+            return method()
+        except Exception:
+            return default
+
+    def _safe_metadata(self, target, method_name, default=None):
+        return self._json_value(self._safe_call(target, method_name, default))
+
+    def _parm_template_snapshot(self, template, folder_path=None):
+        snapshot = {
+            "name": template.name(),
+            "label": template.label(),
+            "type": self._enum_name(template.type()),
+            "num_components": self._safe_metadata(template, "numComponents", 1),
+            "default": self._safe_metadata(template, "defaultValue"),
+            "help": self._safe_metadata(template, "help", ""),
+            "hidden": self._safe_metadata(template, "isHidden", False),
+            "label_hidden": self._safe_metadata(template, "isLabelHidden", False),
+            "join_with_next": self._safe_metadata(template, "joinWithNext", False),
+            "tags": self._safe_metadata(template, "tags", {}),
+            "folder_path": list(folder_path or []),
+        }
+
+        naming_scheme = self._safe_metadata(template, "namingScheme")
+        if naming_scheme is not None:
+            snapshot["naming_scheme"] = self._enum_name(naming_scheme)
+
+        for key, method_name in (
+            ("min", "minValue"),
+            ("max", "maxValue"),
+            ("min_is_strict", "minIsStrict"),
+            ("max_is_strict", "maxIsStrict"),
+            ("string_type", "stringType"),
+            ("file_type", "fileType"),
+            ("menu_type", "menuType"),
+        ):
+            value = self._safe_metadata(template, method_name)
+            if value is not None:
+                snapshot[key] = self._enum_name(value) if key.endswith("_type") else value
+
+        menu_items = self._safe_metadata(template, "menuItems")
+        if menu_items:
+            menu_labels = self._safe_metadata(template, "menuLabels", menu_items)
+            snapshot["menu"] = [
+                {"value": item, "label": menu_labels[index] if index < len(menu_labels) else item}
+                for index, item in enumerate(menu_items)
+            ]
+
+        conditionals = self._safe_call(template, "conditionals")
+        if conditionals:
+            snapshot["conditionals"] = {
+                self._enum_name(key): value
+                for key, value in conditionals.items()
+            }
+        return snapshot
+
+    def _flatten_parm_templates(self, templates, folder_path=None):
+        flattened = []
+        for template in templates:
+            child_templates = self._safe_call(template, "parmTemplates")
+            template_type = self._enum_name(template.type())
+            if child_templates and template_type in {"Folder", "FolderSet"}:
+                flattened.extend(
+                    self._flatten_parm_templates(
+                        child_templates,
+                        list(folder_path or []) + [template.label()],
+                    )
+                )
+            else:
+                flattened.append(self._parm_template_snapshot(template, folder_path))
+        return flattened
+
+    def _node_type_categories(self):
+        categories = hou.nodeTypeCategories()
+        return sorted(categories.items(), key=lambda item: item[0].lower())
+
+    def _resolve_node_type(self, node_type, category=None):
+        if not node_type:
+            raise ValueError("node_type cannot be empty")
+
+        matches = []
+        for category_key, category_object in self._node_type_categories():
+            category_name = category_object.name()
+            if category and category.lower() not in {
+                category_key.lower(),
+                category_name.lower(),
+            }:
+                continue
+            for type_name, type_object in category_object.nodeTypes().items():
+                qualified_names = {
+                    type_name,
+                    type_object.name(),
+                    f"{category_key}/{type_name}",
+                    f"{category_name}/{type_name}",
+                }
+                if node_type in qualified_names:
+                    matches.append(type_object)
+
+        if not matches:
+            raise ValueError(
+                f"Node type not found: {node_type}"
+                + (f" in category {category}" if category else "")
+            )
+        if len(matches) > 1 and not category:
+            categories = sorted({match.category().name() for match in matches})
+            raise ValueError(
+                f"Node type '{node_type}' exists in multiple categories: {', '.join(categories)}. "
+                "Specify category."
+            )
+        return matches[0]
+
+    def _node_type_snapshot(self, node_type, include_parameters=False):
+        definition = self._safe_call(node_type, "definition")
+        snapshot = {
+            "name": node_type.name(),
+            "category": node_type.category().name(),
+            "qualified_name": f"{node_type.category().name()}/{node_type.name()}",
+            "description": self._safe_metadata(node_type, "description", ""),
+            "icon": self._safe_metadata(node_type, "icon", ""),
+            "min_inputs": self._safe_metadata(node_type, "minNumInputs"),
+            "max_inputs": self._safe_metadata(node_type, "maxNumInputs"),
+            "max_outputs": self._safe_metadata(node_type, "maxNumOutputs"),
+            "is_hda": definition is not None,
+        }
+        if definition is not None:
+            snapshot["hda"] = {
+                "library_file": self._safe_metadata(definition, "libraryFilePath"),
+                "version": self._safe_metadata(definition, "version"),
+            }
+        if include_parameters:
+            group = node_type.parmTemplateGroup()
+            snapshot["parameters"] = self._flatten_parm_templates(group.parmTemplates())
+        return snapshot
+
+    def list_node_types(self, category=None, search=None, offset=0, limit=100):
+        """List installed node types with stable pagination and optional filtering."""
+        node_types = []
+        search_lower = search.lower() if search else None
+        for category_key, category_object in self._node_type_categories():
+            category_name = category_object.name()
+            if category and category.lower() not in {
+                category_key.lower(),
+                category_name.lower(),
+            }:
+                continue
+            for node_type in category_object.nodeTypes().values():
+                snapshot = self._node_type_snapshot(node_type)
+                searchable = " ".join([
+                    snapshot["name"],
+                    snapshot["category"],
+                    snapshot["description"] or "",
+                ]).lower()
+                if search_lower and search_lower not in searchable:
+                    continue
+                node_types.append(snapshot)
+        node_types.sort(key=lambda item: (item["category"].lower(), item["name"].lower()))
+        result = paginate(node_types, offset=offset, limit=limit)
+        result["categories"] = [
+            {"key": key, "name": category_object.name()}
+            for key, category_object in self._node_type_categories()
+        ]
+        return result
+
+    def get_node_type_schema(self, node_type, category=None):
+        """Return complete reflected metadata for one installed Houdini node type."""
+        return self._node_type_snapshot(
+            self._resolve_node_type(node_type, category),
+            include_parameters=True,
+        )
+
+    def list_parameters(
+        self,
+        path=None,
+        node_type=None,
+        category=None,
+        search=None,
+        offset=0,
+        limit=100,
+    ):
+        """List parameters for a live node or an installed node type."""
+        if bool(path) == bool(node_type):
+            raise ValueError("Specify exactly one of path or node_type")
+
+        if path:
+            node = hou.node(path)
+            if not node:
+                raise ValueError(f"Node not found: {path}")
+            parameters = []
+            for parm in node.parms():
+                snapshot = self._parm_template_snapshot(parm.parmTemplate())
+                snapshot.update({
+                    "value": self._safe_metadata(parm, "eval"),
+                    "raw_value": self._safe_metadata(parm, "rawValue"),
+                    "disabled": self._safe_metadata(parm, "isDisabled", False),
+                    "locked": self._safe_metadata(parm, "isLocked", False),
+                    "has_expression": self._safe_metadata(parm, "expression") is not None,
+                })
+                parameters.append(snapshot)
+            source = {"path": node.path(), "node_type": node.type().name()}
+        else:
+            resolved = self._resolve_node_type(node_type, category)
+            parameters = self._flatten_parm_templates(
+                resolved.parmTemplateGroup().parmTemplates()
+            )
+            source = {
+                "node_type": resolved.name(),
+                "category": resolved.category().name(),
+            }
+
+        if search:
+            search_lower = search.lower()
+            parameters = [
+                parameter
+                for parameter in parameters
+                if search_lower in " ".join([
+                    parameter.get("name", ""),
+                    parameter.get("label", ""),
+                    parameter.get("help", ""),
+                ]).lower()
+            ]
+        parameters.sort(key=lambda item: item["name"].lower())
+        result = paginate(parameters, offset=offset, limit=limit)
+        result["source"] = source
+        return result
+
+    def list_hdas(self, search=None, offset=0, limit=100):
+        """List installed Houdini digital asset definitions discoverable as node types."""
+        definitions = {}
+        search_lower = search.lower() if search else None
+        for _, category_object in self._node_type_categories():
+            for node_type in category_object.nodeTypes().values():
+                definition = self._safe_call(node_type, "definition")
+                if definition is None:
+                    continue
+                snapshot = self._node_type_snapshot(node_type)
+                key = (
+                    snapshot["hda"].get("library_file"),
+                    snapshot["qualified_name"],
+                )
+                searchable = " ".join([
+                    snapshot["name"],
+                    snapshot["category"],
+                    snapshot.get("description", ""),
+                    snapshot["hda"].get("library_file") or "",
+                ]).lower()
+                if search_lower and search_lower not in searchable:
+                    continue
+                definitions[key] = snapshot
+        items = sorted(
+            definitions.values(),
+            key=lambda item: (item["category"].lower(), item["name"].lower()),
+        )
+        return paginate(items, offset=offset, limit=limit)
+
+    def _node_flags(self, node):
+        return {
+            "bypassed": node.isBypassed() if hasattr(node, "isBypassed") else None,
+            "display": node.isDisplayFlagSet() if hasattr(node, "isDisplayFlagSet") else None,
+            "render": node.isRenderFlagSet() if hasattr(node, "isRenderFlagSet") else None,
+            "template": node.isTemplateFlagSet() if hasattr(node, "isTemplateFlagSet") else None,
+        }
+
+    def _color_snapshot(self, color):
+        if color is None:
+            return None
+        return str(color)
+
+    def _parm_snapshot(self, parm):
+        template = parm.parmTemplate()
+        try:
+            value = parm.eval()
+            json.dumps(value)
+        except Exception:
+            value = self._safe_metadata(parm, "rawValue", "<unavailable>")
+
+        return {
+            "name": parm.name(),
+            "label": parm.parmTemplate().label(),
+            "value": value,
+            "raw_value": parm.rawValue(),
+            "type": template.type().name(),
+            "disabled": parm.isDisabled(),
+        }
+
+    def _node_snapshot(self, node, include_parms=False, parm_offset=0, parm_limit=40):
+        info = {
+            "name": node.name(),
+            "path": node.path(),
+            "type": node.type().name(),
+            "category": node.type().category().name(),
+            "position": [node.position()[0], node.position()[1]],
+            "color": None,
+            "flags": self._node_flags(node),
+            "comment": node.comment() if hasattr(node, "comment") else "",
+            "inputs": [],
+            "outputs": [],
+        }
+
+        for input_index, in_node in enumerate(node.inputs()):
+            if in_node:
+                info["inputs"].append({
+                    "input_index": input_index,
+                    "path": in_node.path(),
+                    "name": in_node.name(),
+                    "type": in_node.type().name(),
+                })
+
+        for conn in node.outputConnections():
+            out_node = conn.outputNode()
+            if out_node is None:
+                continue
+            info["outputs"].append({
+                "output_index": conn.outputIndex(),
+                "input_index": conn.inputIndex(),
+                "path": out_node.path(),
+                "name": out_node.name(),
+                "type": out_node.type().name(),
+            })
+
+        if include_parms:
+            parm_page = paginate(
+                node.parms(),
+                offset=parm_offset,
+                limit=parm_limit,
+            )
+            info["parameters"] = [
+                self._parm_snapshot(parm)
+                for parm in parm_page.pop("items")
+            ]
+            info["parameter_page"] = parm_page
+
+        return info
+
+    def _current_network_path(self):
+        try:
+            network_type = hou.paneTabType.NetworkEditor
+            for pane in hou.ui.paneTabs():
+                if pane.type() == network_type:
+                    try:
+                        pwd = pane.pwd()
+                        if pwd:
+                            return pwd.path()
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        selected = hou.selectedNodes()
+        if selected:
+            parent = selected[0].parent()
+            if parent:
+                return parent.path()
+
+        return "/obj"
+
+    def get_current_context(self):
+        """Returns the current live Houdini editor context without scanning the whole hip."""
+        network_path = self._current_network_path()
+        network = hou.node(network_path)
+        selected = [self._node_snapshot(node, include_parms=False) for node in hou.selectedNodes()]
+        return {
+            "hip_file": hou.hipFile.name(),
+            "frame": hou.frame(),
+            "fps": hou.fps(),
+            "network_path": network_path,
+            "network_type": network.type().name() if network else None,
+            "selection": selected,
+        }
+
+    def get_selection(self, include_parms=False, parm_offset=0, parm_limit=40):
+        """Returns currently selected nodes in the open Houdini session."""
+        return {
+            "network_path": self._current_network_path(),
+            "nodes": [
+                self._node_snapshot(
+                    node,
+                    include_parms=include_parms,
+                    parm_offset=parm_offset,
+                    parm_limit=parm_limit,
+                )
+                for node in hou.selectedNodes()
+            ],
+        }
+
+    def get_network(
+        self,
+        path=None,
+        include_parms=False,
+        child_offset=0,
+        child_limit=100,
+        parm_offset=0,
+        parm_limit=20,
+    ):
+        """Returns a compact snapshot of one network's direct children and connections."""
+        network_path = path or self._current_network_path()
+        network = hou.node(network_path)
+        if not network:
+            raise ValueError(f"Network path not found: {network_path}")
+
+        all_children = list(network.children())
+        child_page = paginate(
+            all_children,
+            offset=child_offset,
+            limit=child_limit,
+        )
+        children = child_page.pop("items")
+        child_paths = set(child.path() for child in children)
+        connections = []
+        for child in children:
+            for conn in child.outputConnections():
+                out_node = conn.outputNode()
+                # Houdini may retain a connection object whose downstream node
+                # is unavailable while a network is being edited.  A compact
+                # inspection query must remain read-only and resilient here.
+                if out_node is not None and out_node.path() in child_paths:
+                    connections.append({
+                        "from": child.path(),
+                        "to": out_node.path(),
+                        "output_index": conn.outputIndex(),
+                        "input_index": conn.inputIndex(),
+                    })
+
+        return {
+            "path": network.path(),
+            "type": network.type().name(),
+            "child_count": len(all_children),
+            "child_page": child_page,
+            "children": [
+                self._node_snapshot(
+                    child,
+                    include_parms=include_parms,
+                    parm_offset=parm_offset,
+                    parm_limit=parm_limit,
+                )
+                for child in children
+            ],
+            "connections": connections,
+        }
+
+    # -------------------------------------------------------------------------
+    # Cook and Geometry Validation
+    # -------------------------------------------------------------------------
+
+    def _cook_diagnostics(self, node, force=False):
+        cook_exception = None
+        try:
+            node.cook(force=bool(force))
+        except Exception as exc:
+            cook_exception = {
+                "type": type(exc).__name__,
+                "message": str(exc),
+            }
+
+        errors = list(self._safe_metadata(node, "errors", ()) or ())
+        warnings = list(self._safe_metadata(node, "warnings", ()) or ())
+        if cook_exception:
+            errors.append(cook_exception["message"])
+        return {
+            "path": node.path(),
+            "type": node.type().name(),
+            "forced": bool(force),
+            "errors": errors,
+            "warnings": warnings,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "cook_count": self._safe_metadata(node, "cookCount"),
+            "needs_to_cook": self._safe_metadata(node, "needsToCook"),
+            "time_dependent": self._safe_metadata(node, "isTimeDependent"),
+            "cook_exception": cook_exception,
+            "passed": not errors,
+        }
+
+    def get_cook_diagnostics(self, path, force=False):
+        """Cook a node and return errors, warnings, and cook-state metadata."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+        return self._cook_diagnostics(node, force=force)
+
+    def _geometry_node(self, node):
+        geometry_method = getattr(node, "geometry", None)
+        if callable(geometry_method):
+            return node
+        display_node_method = getattr(node, "displayNode", None)
+        if callable(display_node_method):
+            display_node = display_node_method()
+            if display_node and callable(getattr(display_node, "geometry", None)):
+                return display_node
+        raise ValueError(
+            f"Node has no directly inspectable geometry: {node.path()}. "
+            "Target a SOP node or an object with a display SOP."
+        )
+
+    def _attribute_snapshot(self, attribute):
+        return {
+            "name": attribute.name(),
+            "data_type": self._enum_name(attribute.dataType()),
+            "size": self._safe_metadata(attribute, "size"),
+            "type_info": self._enum_name(self._safe_metadata(attribute, "typeInfo")),
+            "is_array": self._safe_metadata(attribute, "isArrayType", False),
+        }
+
+    def _group_snapshot(self, group, element_method):
+        elements = self._safe_metadata(group, element_method, ()) or ()
+        return {
+            "name": group.name(),
+            "element_count": len(elements),
+        }
+
+    def _numeric_integrity(self, geometry, max_elements=10000):
+        vertices = (
+            vertex
+            for primitive in geometry.prims()
+            for vertex in primitive.vertices()
+        )
+        scope_specs = (
+            ("point", geometry.pointAttribs(), geometry.points()),
+            ("primitive", geometry.primAttribs(), geometry.prims()),
+            ("vertex", geometry.vertexAttribs(), vertices),
+        )
+        invalid = []
+        scanned_values = 0
+        truncated = False
+
+        for scope, attributes, elements in scope_specs:
+            numeric_attributes = [
+                attribute
+                for attribute in attributes
+                if self._enum_name(attribute.dataType()) in {"Float", "Int"}
+            ]
+            for element_index, element in enumerate(elements):
+                if element_index >= max_elements:
+                    truncated = True
+                    break
+                for attribute in numeric_attributes:
+                    try:
+                        value = element.attribValue(attribute)
+                    except Exception:
+                        continue
+                    scanned_values += 1
+                    invalid.extend(find_non_finite_numbers(
+                        value,
+                        f"{scope}[{element_index}].{attribute.name()}",
+                    ))
+
+        for attribute in geometry.globalAttribs():
+            if self._enum_name(attribute.dataType()) not in {"Float", "Int"}:
+                continue
+            try:
+                value = geometry.attribValue(attribute)
+            except Exception:
+                continue
+            scanned_values += 1
+            invalid.extend(find_non_finite_numbers(
+                value,
+                f"detail.{attribute.name()}",
+            ))
+
+        return {
+            "passed": not invalid,
+            "invalid_values": invalid[:100],
+            "invalid_value_count": len(invalid),
+            "scanned_values": scanned_values,
+            "max_elements_per_scope": max_elements,
+            "truncated": truncated or len(invalid) > 100,
+        }
+
+    def _geometry_summary(self, node, include_numeric_check=True, max_elements=10000):
+        geometry_node = self._geometry_node(node)
+        geometry = geometry_node.geometry()
+        if geometry is None:
+            raise ValueError(f"Node returned no geometry: {geometry_node.path()}")
+
+        bbox = geometry.boundingBox()
+        minimum = list(bbox.minvec())
+        maximum = list(bbox.maxvec())
+        size = list(bbox.sizevec())
+        center = list(bbox.center())
+        attributes = {
+            "point": [self._attribute_snapshot(item) for item in geometry.pointAttribs()],
+            "primitive": [self._attribute_snapshot(item) for item in geometry.primAttribs()],
+            "vertex": [self._attribute_snapshot(item) for item in geometry.vertexAttribs()],
+            "detail": [self._attribute_snapshot(item) for item in geometry.globalAttribs()],
+        }
+        groups = {
+            "point": [
+                self._group_snapshot(group, "points")
+                for group in geometry.pointGroups()
+            ],
+            "primitive": [
+                self._group_snapshot(group, "prims")
+                for group in geometry.primGroups()
+            ],
+            "edge": [
+                self._group_snapshot(group, "edges")
+                for group in geometry.edgeGroups()
+            ],
+        }
+        summary = {
+            "requested_path": node.path(),
+            "geometry_path": geometry_node.path(),
+            "topology": {
+                "points": len(geometry.points()),
+                "primitives": len(geometry.prims()),
+                "vertices": sum(len(primitive.vertices()) for primitive in geometry.prims()),
+            },
+            "bounds": {
+                "min": minimum,
+                "max": maximum,
+                "size": size,
+                "center": center,
+                "is_degenerate": not all(component > 0 for component in size),
+            },
+            "attributes": attributes,
+            "groups": groups,
+        }
+        if include_numeric_check:
+            summary["numeric_integrity"] = self._numeric_integrity(
+                geometry,
+                max_elements=max_elements,
+            )
+        return summary
+
+    def get_geometry_summary(
+        self,
+        path,
+        force_cook=False,
+        include_numeric_check=True,
+        max_elements=10000,
+    ):
+        """Return topology, bounds, attributes, groups, and numeric-integrity checks."""
+        if max_elements < 1:
+            raise ValueError("max_elements must be at least 1")
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+        diagnostics = self._cook_diagnostics(node, force=force_cook)
+        summary = self._geometry_summary(
+            node,
+            include_numeric_check=include_numeric_check,
+            max_elements=min(max_elements, 100000),
+        )
+        summary["cook"] = diagnostics
+        return summary
+
+    def _assertion(self, name, expected, actual, passed):
+        return {
+            "name": name,
+            "expected": expected,
+            "actual": actual,
+            "passed": bool(passed),
+        }
+
+    def validate_node(self, path, expectations=None, force_cook=False, max_elements=10000):
+        """Validate a node against explicit, machine-checkable postconditions."""
+        supported = {
+            "no_errors",
+            "no_warnings",
+            "require_geometry",
+            "no_invalid_numbers",
+            "bounds_nonzero",
+            "min_points",
+            "max_points",
+            "min_primitives",
+            "max_primitives",
+            "required_point_attributes",
+            "required_primitive_attributes",
+            "required_detail_attributes",
+            "required_point_groups",
+            "required_primitive_groups",
+        }
+        expectations = expectations or {
+            "no_errors": True,
+            "no_invalid_numbers": True,
+        }
+        if not isinstance(expectations, dict):
+            raise ValueError("expectations must be a dictionary")
+        unknown = sorted(set(expectations) - supported)
+        if unknown:
+            raise ValueError(
+                f"Unsupported expectations: {', '.join(unknown)}. "
+                f"Supported expectations: {', '.join(sorted(supported))}"
+            )
+
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+        cook = self._cook_diagnostics(node, force=force_cook)
+        geometry = None
+        geometry_error = None
+        try:
+            geometry = self._geometry_summary(
+                node,
+                include_numeric_check=True,
+                max_elements=min(max_elements, 100000),
+            )
+        except Exception as exc:
+            geometry_error = str(exc)
+
+        assertions = []
+        if "no_errors" in expectations:
+            expected = bool(expectations["no_errors"])
+            actual = cook["error_count"] == 0
+            assertions.append(self._assertion("no_errors", expected, actual, actual == expected))
+        if "no_warnings" in expectations:
+            expected = bool(expectations["no_warnings"])
+            actual = cook["warning_count"] == 0
+            assertions.append(self._assertion("no_warnings", expected, actual, actual == expected))
+        if "require_geometry" in expectations:
+            expected = bool(expectations["require_geometry"])
+            actual = geometry is not None
+            assertions.append(self._assertion("require_geometry", expected, actual, actual == expected))
+
+        geometry_expectations = set(expectations) - {
+            "no_errors",
+            "no_warnings",
+            "require_geometry",
+        }
+        if geometry_expectations and geometry is None:
+            for name in sorted(geometry_expectations):
+                assertions.append(self._assertion(
+                    name,
+                    expectations[name],
+                    {"geometry_error": geometry_error},
+                    False,
+                ))
+        elif geometry is not None:
+            topology = geometry["topology"]
+            attributes = {
+                scope: {item["name"] for item in items}
+                for scope, items in geometry["attributes"].items()
+            }
+            groups = {
+                scope: {item["name"] for item in items}
+                for scope, items in geometry["groups"].items()
+            }
+            comparisons = {
+                "min_points": (topology["points"], lambda actual, expected: actual >= expected),
+                "max_points": (topology["points"], lambda actual, expected: actual <= expected),
+                "min_primitives": (topology["primitives"], lambda actual, expected: actual >= expected),
+                "max_primitives": (topology["primitives"], lambda actual, expected: actual <= expected),
+            }
+            for name, (actual, predicate) in comparisons.items():
+                if name in expectations:
+                    expected = expectations[name]
+                    assertions.append(self._assertion(name, expected, actual, predicate(actual, expected)))
+
+            if "no_invalid_numbers" in expectations:
+                expected = bool(expectations["no_invalid_numbers"])
+                actual = geometry["numeric_integrity"]["passed"]
+                assertions.append(self._assertion(
+                    "no_invalid_numbers",
+                    expected,
+                    actual,
+                    actual == expected,
+                ))
+            if "bounds_nonzero" in expectations:
+                expected = bool(expectations["bounds_nonzero"])
+                actual = not geometry["bounds"]["is_degenerate"]
+                assertions.append(self._assertion("bounds_nonzero", expected, actual, actual == expected))
+
+            collection_checks = {
+                "required_point_attributes": attributes["point"],
+                "required_primitive_attributes": attributes["primitive"],
+                "required_detail_attributes": attributes["detail"],
+                "required_point_groups": groups["point"],
+                "required_primitive_groups": groups["primitive"],
+            }
+            for name, available in collection_checks.items():
+                if name not in expectations:
+                    continue
+                expected = list(expectations[name])
+                missing = sorted(set(expected) - available)
+                assertions.append(self._assertion(
+                    name,
+                    expected,
+                    {"available": sorted(available), "missing": missing},
+                    not missing,
+                ))
+
+        return {
+            "path": node.path(),
+            "passed": all(assertion["passed"] for assertion in assertions),
+            "assertions": assertions,
+            "cook": cook,
+            "geometry": geometry,
+            "geometry_error": geometry_error,
+        }
+
+    def get_scene_info(self):
+        """Returns basic info about the current .hip file and a few top-level nodes."""
+        hip_file = hou.hipFile.name()
+        scene_info = {
+            "name": os.path.basename(hip_file) if hip_file else "Untitled",
+            "filepath": hip_file or "",
+            "node_count": len(hou.node("/").allSubChildren()),
+            "nodes": [],
+            "fps": hou.fps(),
+            "start_frame": hou.playbar.frameRange()[0],
+            "end_frame": hou.playbar.frameRange()[1],
+        }
+
+        root = hou.node("/")
+        contexts = ["obj", "shop", "out", "ch", "vex", "stage"]
+        top_nodes = []
+        for ctx_name in contexts:
+            ctx_node = root.node(ctx_name)
+            if ctx_node:
+                for node in ctx_node.children():
+                    if len(top_nodes) >= 10:
+                        break
+                    top_nodes.append({
+                        "name": node.name(),
+                        "path": node.path(),
+                        "type": node.type().name(),
+                        "category": ctx_name,
+                    })
+                if len(top_nodes) >= 10:
+                    break
+
+        scene_info["nodes"] = top_nodes
+        return scene_info
+
+    def create_node(self, node_type, parent_path="/obj", name=None, position=None, parameters=None):
+        """Creates a new node in the specified parent."""
+        try:
+            parent = hou.node(parent_path)
+            if not parent:
+                raise ValueError(f"Parent path not found: {parent_path}")
+
+            with hou.undos.group("HoudiniLens Create Node"):
+                node = parent.createNode(node_type, node_name=name)
+                if position and len(position) >= 2:
+                    node.setPosition([position[0], position[1]])
+                if parameters:
+                    missing = [
+                        parameter_name
+                        for parameter_name in parameters
+                        if node.parm(parameter_name) is None
+                    ]
+                    if missing:
+                        available = [parm.name() for parm in node.parms()]
+                        suggestions = {
+                            parameter_name: difflib.get_close_matches(
+                                parameter_name,
+                                available,
+                                n=3,
+                            )
+                            for parameter_name in missing
+                        }
+                        created_path = node.path()
+                        node.destroy()
+                        return failure(
+                            "parameters_not_found",
+                            f"Node creation was rolled back because parameters were not found: {', '.join(missing)}",
+                            origin="houdini.create_node",
+                            details={
+                                "node_type": node_type,
+                                "rolled_back_path": created_path,
+                                "missing": missing,
+                                "suggestions": suggestions,
+                            },
+                            suggestion="Call get_node_type_schema before creating the node, then retry with valid parameter names.",
+                        )
+                    for p_name, p_val in parameters.items():
+                        node.parm(p_name).set(p_val)
+
+            return {
+                "name": node.name(),
+                "path": node.path(),
+                "type": node.type().name(),
+                "position": list(node.position()),
+                "flags": self._node_flags(node),
+                "cook": self._cook_diagnostics(node, force=False),
+            }
+        except Exception as e:
+            raise Exception(f"Failed to create node: {str(e)}")
+
+    def modify_node(self, path, parameters=None, position=None, name=None):
+        """Modifies an existing node."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+
+        changes = []
+        old_name = node.name()
+        missing = [
+            parameter_name
+            for parameter_name in (parameters or {})
+            if node.parm(parameter_name) is None
+        ]
+        if missing:
+            available = [parm.name() for parm in node.parms()]
+            return failure(
+                "parameters_not_found",
+                f"No changes were made because parameters were not found: {', '.join(missing)}",
+                origin="houdini.modify_node",
+                details={
+                    "path": path,
+                    "missing": missing,
+                    "suggestions": {
+                        item: difflib.get_close_matches(item, available, n=3)
+                        for item in missing
+                    },
+                },
+                suggestion="Call list_parameters for this node and retry.",
+            )
+
+        with hou.undos.group("HoudiniLens Modify Node"):
+            if name and name != old_name:
+                node.setName(name)
+                changes.append(f"Renamed from {old_name} to {name}")
+
+            if position and len(position) >= 2:
+                node.setPosition([position[0], position[1]])
+                changes.append(f"Position set to {position}")
+
+            if parameters:
+                for p_name, p_val in parameters.items():
+                    parm = node.parm(p_name)
+                    old_val = parm.eval()
+                    parm.set(p_val)
+                    changes.append(f"Parameter {p_name} changed from {old_val} to {p_val}")
+
+        return {
+            "path": node.path(),
+            "changes": changes,
+            "cook": self._cook_diagnostics(node, force=False),
+        }
+
+    def delete_node(self, path):
+        """Deletes a node from the scene."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+        node_path = node.path()
+        node_name = node.name()
+        with hou.undos.group("HoudiniLens Delete Node"):
+            node.destroy()
+        return {"deleted": node_path, "name": node_name}
+
+    def set_parameters(self, path, parameters):
+        """Set parameters after validating every name so missing names cannot cause partial edits."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+        if not isinstance(parameters, dict):
+            raise ValueError("parameters must be a dictionary")
+
+        missing = [name for name in parameters if node.parm(name) is None]
+        if missing:
+            available = [parm.name() for parm in node.parms()]
+            return failure(
+                "parameters_not_found",
+                f"No parameters were changed because parameters were not found: {', '.join(missing)}",
+                origin="houdini.set_parameters",
+                details={
+                    "path": path,
+                    "missing": missing,
+                    "suggestions": {
+                        name: difflib.get_close_matches(name, available, n=3)
+                        for name in missing
+                    },
+                },
+                suggestion="Call list_parameters for this node and retry with valid parameter names.",
+            )
+
+        changed = []
+        with hou.undos.group("HoudiniLens Set Parameters"):
+            for name, value in parameters.items():
+                parm = node.parm(name)
+                old_value = parm.eval()
+                parm.set(value)
+                changed.append({
+                    "name": name,
+                    "old": self._json_value(old_value),
+                    "requested": self._json_value(value),
+                    "actual": self._safe_metadata(parm, "eval"),
+                })
+
+        return {
+            "path": node.path(),
+            "changed": changed,
+            "cook": self._cook_diagnostics(node, force=False),
+        }
+
+    def connect_nodes(self, src_path, dst_path, input_index=0, output_index=0):
+        """Connects one node output to another node input."""
+        src = hou.node(src_path)
+        dst = hou.node(dst_path)
+        if not src:
+            raise ValueError(f"Source node not found: {src_path}")
+        if not dst:
+            raise ValueError(f"Destination node not found: {dst_path}")
+
+        with hou.undos.group("HoudiniLens Connect Nodes"):
+            dst.setInput(input_index, src, output_index)
+
+        return {
+            "from": src.path(),
+            "to": dst.path(),
+            "input_index": input_index,
+            "output_index": output_index,
+            "destination_cook": self._cook_diagnostics(dst, force=False),
+        }
+
+    def layout_children(self, path=None):
+        """Auto-layouts a network's direct children."""
+        network_path = path or self._current_network_path()
+        network = hou.node(network_path)
+        if not network:
+            raise ValueError(f"Network path not found: {network_path}")
+
+        with hou.undos.group("HoudiniLens Layout Children"):
+            network.layoutChildren()
+
+        return {"path": network.path(), "child_count": len(network.children())}
+
+    def layout_graph(self, path=None, node_paths=None, x_spacing=4.0, y_spacing=2.5,
+                     anchor=None):
+        """Lay out a node graph in readable, left-to-right dependency layers.
+
+        Unlike ``layout_children`` this preserves graph flow: source nodes are
+        placed on the left, consumers on successive columns to the right, and
+        unrelated nodes are left untouched when ``node_paths`` is supplied.
+        """
+        network_path = path or self._current_network_path()
+        network = hou.node(network_path)
+        if not network:
+            raise ValueError(f"Network path not found: {network_path}")
+
+        if node_paths is None:
+            nodes = list(network.children())
+        else:
+            nodes = []
+            for node_path in node_paths:
+                node = hou.node(node_path)
+                if not node:
+                    raise ValueError(f"Node not found: {node_path}")
+                if node.parent() != network:
+                    raise ValueError(f"Node {node_path} is not a child of {network.path()}")
+                nodes.append(node)
+
+        if not nodes:
+            return {"path": network.path(), "node_count": 0, "layers": 0}
+
+        x_spacing = float(x_spacing)
+        y_spacing = float(y_spacing)
+        if x_spacing <= 0 or y_spacing <= 0:
+            raise ValueError("x_spacing and y_spacing must be positive")
+
+        node_set = set(nodes)
+        predecessors = {node: set() for node in nodes}
+        successors = {node: set() for node in nodes}
+        for node in nodes:
+            for upstream in node.inputs():
+                if upstream in node_set and upstream != node:
+                    predecessors[node].add(upstream)
+                    successors[upstream].add(node)
+
+        # Longest-path layering gives a stable, easy-to-follow left-to-right
+        # graph. Cyclic nodes are placed after their acyclic predecessors.
+        pending = {node: set(inputs) for node, inputs in predecessors.items()}
+        ready = sorted((node for node, inputs in pending.items() if not inputs),
+                       key=lambda item: (item.position()[1], item.name()))
+        layer = {}
+        while ready:
+            node = ready.pop(0)
+            layer[node] = max((layer[parent] + 1 for parent in predecessors[node]), default=0)
+            for downstream in sorted(successors[node], key=lambda item: item.name()):
+                pending[downstream].discard(node)
+                if not pending[downstream] and downstream not in layer and downstream not in ready:
+                    ready.append(downstream)
+            ready.sort(key=lambda item: (item.position()[1], item.name()))
+
+        if len(layer) != len(nodes):
+            fallback_layer = max(layer.values(), default=-1) + 1
+            for node in sorted((item for item in nodes if item not in layer),
+                               key=lambda item: (item.position()[1], item.name())):
+                layer[node] = fallback_layer
+
+        columns = {}
+        for node, column in layer.items():
+            columns.setdefault(column, []).append(node)
+        for column_nodes in columns.values():
+            column_nodes.sort(key=lambda item: (item.position()[1], item.name()))
+
+        if anchor is not None:
+            if not isinstance(anchor, (list, tuple)) or len(anchor) < 2:
+                raise ValueError("anchor must be a two-item [x, y] position")
+            origin_x, origin_y = float(anchor[0]), float(anchor[1])
+        else:
+            origin_x = min(node.position()[0] for node in nodes)
+            origin_y = max(node.position()[1] for node in nodes)
+
+        with hou.undos.group("HoudiniLens Layout Graph"):
+            for column, column_nodes in columns.items():
+                for row, node in enumerate(column_nodes):
+                    node.setPosition(hou.Vector2(origin_x + column * x_spacing,
+                                                 origin_y - row * y_spacing))
+
+        return {
+            "path": network.path(),
+            "node_count": len(nodes),
+            "layers": len(columns),
+            "layout": "dependency_layers",
+        }
+
+    def set_flags(self, path, display=None, render=None, bypass=None, template=None):
+        """Sets common Houdini node flags when supported by the node."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+
+        changed = []
+        with hou.undos.group("HoudiniLens Set Flags"):
+            if display is not None and hasattr(node, "setDisplayFlag"):
+                node.setDisplayFlag(bool(display))
+                changed.append("display")
+            if render is not None and hasattr(node, "setRenderFlag"):
+                node.setRenderFlag(bool(render))
+                changed.append("render")
+            if bypass is not None and hasattr(node, "bypass"):
+                node.bypass(bool(bypass))
+                changed.append("bypass")
+            if template is not None and hasattr(node, "setTemplateFlag"):
+                node.setTemplateFlag(bool(template))
+                changed.append("template")
+
+        return {"path": node.path(), "changed": changed, "flags": self._node_flags(node)}
+
+    def get_node_info(self, path):
+        """Returns detailed information about a single node."""
+        node = hou.node(path)
+        if not node:
+            raise ValueError(f"Node not found: {path}")
+
+        node_info = {
+            "name": node.name(),
+            "path": node.path(),
+            "type": node.type().name(),
+            "category": node.type().category().name(),
+            "position": [node.position()[0], node.position()[1]],
+            "color": self._color_snapshot(node.color()),
+            # Flag APIs vary by node category.  Object-level nodes, for
+            # example, do not expose ``isBypassed`` in Houdini 22.  Reuse the
+            # category-safe snapshot helper so inspection never fails merely
+            # because a flag is unsupported by the target node.
+            "is_bypassed": self._node_flags(node)["bypassed"],
+            "is_displayed": self._node_flags(node)["display"],
+            "is_rendered": self._node_flags(node)["render"],
+            "parameters": [],
+            "inputs": [],
+            "outputs": []
+        }
+
+        # Limit to 20 parameters for brevity
+        for i, parm in enumerate(node.parms()):
+            if i >= 20:
+                break
+            node_info["parameters"].append({
+                "name": parm.name(),
+                # hou.Parm does not expose label(); the label belongs to its
+                # parameter template. Keep node inspection available across
+                # Houdini versions rather than failing the entire response.
+                "label": parm.parmTemplate().label(),
+                "value": str(parm.eval()),
+                "raw_value": parm.rawValue(),
+                "type": parm.parmTemplate().type().name()
+            })
+
+        # Inputs
+        for i, in_node in enumerate(node.inputs()):
+            if in_node:
+                node_info["inputs"].append({
+                    "index": i,
+                    "name": in_node.name(),
+                    "path": in_node.path(),
+                    "type": in_node.type().name()
+                })
+
+        # Outputs
+        for i, out_conn in enumerate(node.outputConnections()):
+            out_node = out_conn.outputNode()
+            if out_node is None:
+                continue
+            node_info["outputs"].append({
+                "index": i,
+                "name": out_node.name(),
+                "path": out_node.path(),
+                "type": out_node.type().name(),
+                "input_index": out_conn.inputIndex()
+            })
+
+        return node_info
+
+    def execute_code(self, code):
+        """Executes arbitrary Python code within Houdini."""
+        stdout_capture = io.StringIO()
+        stderr_capture = io.StringIO()
+        try:
+            namespace = {"hou": hou}
+            # Capture stdout/stderr during exec
+            with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
+                exec(code, namespace)
+
+            # Success case: return execution status and captured output
+            return {
+                "executed": True,
+                "stdout": stdout_capture.getvalue(),
+                "stderr": stderr_capture.getvalue()
+            }
+        except Exception as e:
+            # Failure case: print traceback to actual stderr for debugging in Houdini
+            print("--- HoudiniLens: execute_code Error ---", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            print("--- End Error ---", file=sys.stderr)
+            # Re-raise the exception so it's caught by execute_command
+            # and reported back as a standard error message.
+            raise Exception(f"Code execution error: {str(e)}")
+
+    # -------------------------------------------------------------------------
+    # set_material (now completed)
+    # -------------------------------------------------------------------------
+    def set_material(self, node_path, material_type="principledshader", name=None, parameters=None):
+        """Create or reuse a material and assign it to an object-level node."""
+        target_node = hou.node(node_path)
+        if not target_node:
+            raise ValueError(f"Node not found: {node_path}")
+        if target_node.type().category().name() != "Object":
+            raise ValueError(
+                f"Node {node_path} is not an OBJ-level node and cannot accept direct materials."
+            )
+
+        mat_context = hou.node("/mat") or hou.node("/shop")
+        if not mat_context:
+            raise RuntimeError("No /mat or /shop context found to create materials.")
+
+        mat_name = name or f"{material_type}_auto"
+        with hou.undos.group("HoudiniLens Set Material"):
+            mat_node = mat_context.node(mat_name)
+            created_material = mat_node is None
+            if created_material:
+                mat_node = mat_context.createNode(material_type, mat_name)
+
+            missing = [
+                parameter_name
+                for parameter_name in (parameters or {})
+                if mat_node.parm(parameter_name) is None
+            ]
+            if missing:
+                available = [parm.name() for parm in mat_node.parms()]
+                if created_material:
+                    mat_node.destroy()
+                return failure(
+                    "parameters_not_found",
+                    f"Material assignment was cancelled because parameters were not found: {', '.join(missing)}",
+                    origin="houdini.set_material",
+                    details={
+                        "material_type": material_type,
+                        "missing": missing,
+                        "suggestions": {
+                            item: difflib.get_close_matches(item, available, n=3)
+                            for item in missing
+                        },
+                    },
+                    suggestion="Inspect the material node type schema and retry with valid parameter names.",
+                )
+
+            for parameter_name, value in (parameters or {}).items():
+                mat_node.parm(parameter_name).set(value)
+
+            material_path_parm = target_node.parm("shop_materialpath")
+            if not material_path_parm:
+                raise RuntimeError(
+                    f"Node {node_path} has no shop_materialpath parameter. "
+                    "Use a Material SOP for this network instead."
+                )
+            material_path_parm.set(mat_node.path())
+
+        return {
+            "material_node": mat_node.path(),
+            "applied_to": target_node.path(),
+            "created_material": created_material,
+            "cook": self._cook_diagnostics(target_node, force=False),
+        }
+
+    # -------------------------------------------------------------------------
+    # NEW OPUS Import Handler and Helpers
+    # -------------------------------------------------------------------------
+
+    def _download_file(self, url, dest_folder):
+        """
+        Download from 'url' to local 'dest_folder', returning local filepath.
+        Helper for import_opus_url.
+        """
+        if not url:
+            raise ValueError("Download URL cannot be empty.")
+        if not os.path.exists(dest_folder):
+            os.makedirs(dest_folder, exist_ok=True)
+
+        # Generate filename, ensure it ends with .zip if possible
+        try:
+            path_part = urlparse(url).path
+            filename = os.path.basename(path_part) if path_part else f"{uuid.uuid4()}.zip"
+            if not filename.lower().endswith('.zip'):
+                filename += ".zip"
+        except Exception:
+             filename = f"{uuid.uuid4()}.zip" # Fallback
+
+        local_path = os.path.join(dest_folder, filename)
+        # Ensure forward slashes
+        local_path = local_path.replace('\\', '/')
+        print(f"  Downloading {url} => {local_path}")
+
+        try:
+            # Use requests (already imported) for downloading
+            resp = requests.get(url, stream=True, timeout=60) # Add timeout
+            resp.raise_for_status()
+            with open(local_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+            print(f"  Download complete: {local_path}")
+            return local_path
+        except requests.exceptions.RequestException as e:
+             print(f"  Download failed: {str(e)}")
+             # Clean up potentially incomplete file
+             if os.path.exists(local_path):
+                  try: os.remove(local_path)
+                  except: pass
+             raise ConnectionError(f"Failed to download file: {str(e)}") from e
+
+    def _unzip_file(self, zip_path, dest_folder):
+        """
+        Unzip 'zip_path' into 'dest_folder'. Return list of extracted file paths.
+        Helper for import_opus_url.
+        """
+        extracted_files = []
+        print(f"  Unzipping {zip_path} => {dest_folder}")
+        try:
+            with zipfile.ZipFile(zip_path, 'r') as z:
+                z.extractall(dest_folder)
+                # Ensure forward slashes in extracted paths
+                extracted_files = [os.path.join(dest_folder, p).replace('\\', '/') for p in z.namelist()]
+            print(f"  Unzip complete. Extracted {len(extracted_files)} files.")
+            return extracted_files
+        except zipfile.BadZipFile as e:
+             print(f"  Unzip failed: Bad zip file - {str(e)}")
+             raise ValueError(f"Downloaded file is not a valid zip file: {str(e)}") from e
+        except Exception as e:
+             print(f"  Unzip failed: {str(e)}")
+             raise IOError(f"Failed to unzip file: {str(e)}") from e
+
+    def handle_import_opus_url(self, url, node_name="opus_import"):
+        """
+        Downloads a ZIP file from URL, unzips it, finds a USD file,
+        and imports it into a new subnet in Houdini.
+        """
+        temp_dir = None
+        try:
+            # Create a unique temporary directory for download and extraction
+            temp_dir = tempfile.mkdtemp(prefix="houdini_opus_import_")
+            print(f"Created temporary directory: {temp_dir}")
+
+            # Download the zip file
+            zip_filepath = self._download_file(url, temp_dir)
+            if not zip_filepath or not os.path.exists(zip_filepath):
+                 raise FileNotFoundError("Download failed or file not found.")
+
+            # Unzip the file
+            extract_dir = os.path.join(temp_dir, "extracted")
+            extracted_files = self._unzip_file(zip_filepath, extract_dir)
+            if not extracted_files:
+                 raise FileNotFoundError("Unzip failed or zip file was empty.")
+
+            # Find the primary USD file (e.g., .usd, .usda, .usdc)
+            # Also check for GLTF/GLB as the zip name was gltf.zip
+            import_file = None
+            possible_usd_extensions = (".usd", ".usda", ".usdc")
+            possible_gltf_extensions = (".gltf", ".glb")
+
+            # Prioritize USD files
+            for f in extracted_files:
+                if f.lower().endswith(possible_usd_extensions):
+                    import_file = f
+                    print(f"Found USD file: {import_file}")
+                    break
+
+            # If no USD found, check for GLTF/GLB
+            if not import_file:
+                for f in extracted_files:
+                     if f.lower().endswith(possible_gltf_extensions):
+                        import_file = f
+                        print(f"Found GLTF/GLB file: {import_file}")
+                        break # Take the first match
+
+            if not import_file:
+                 raise FileNotFoundError(f"No USD ({possible_usd_extensions}) or GLTF/GLB ({possible_gltf_extensions}) file found in the extracted contents.")
+
+            # --- Import into Houdini using gltf_hierarchy node directly in /obj ---
+            obj_context = hou.node("/obj")
+            if not obj_context:
+                 raise RuntimeError("Cannot find /obj context in Houdini.")
+
+            # Create a gltf_hierarchy node directly in /obj
+            node_actual_name = node_name or "opus_import"
+            gltf_node = obj_context.createNode("gltf_hierarchy", node_actual_name)
+            if not gltf_node:
+                 raise RuntimeError(f"Failed to create gltf_hierarchy node '{node_actual_name}' in /obj.")
+            print(f"Created gltf_hierarchy node: {gltf_node.path()}")
+
+            # Set the filename parameter
+            print(f"Setting filename on {gltf_node.path()} to {import_file}")
+            try:
+                 # Parameter name might vary slightly, check common names
+                 param_name = "filename"
+                 if not gltf_node.parm(param_name):
+                      param_name = "file"
+                      if not gltf_node.parm(param_name):
+                           raise RuntimeError(f"Could not find filename parameter ('filename' or 'file') on {gltf_node.path()}")
+
+                 gltf_node.parm(param_name).set(import_file)
+                 print(f"Set parameter '{param_name}' successfully.")
+            except hou.Error as parm_e:
+                 print(f"Error setting filename parameter on gltf_hierarchy node: {parm_e}")
+                 raise RuntimeError(f"Failed to set filename on gltf_hierarchy node: {parm_e}") from parm_e
+
+            # Press the Build Scene button
+            build_scene_parm = gltf_node.parm("buildscene")
+            if build_scene_parm:
+                 print(f"Pressing 'Build Scene' button on {gltf_node.path()}")
+                 build_scene_parm.pressButton()
+            else:
+                 print(f"Warning: Could not find 'buildscene' parameter on {gltf_node.path()}. Scene might not be built automatically.")
+
+            # Layout nodes in /obj (optional, might be useful)
+            obj_context.layoutChildren()
+
+            # Return the path to the gltf_hierarchy node
+            return {"status": "success", "imported_node_path": gltf_node.path(), "imported_file": import_file}
+
+        except Exception as e:
+            error_message = f"OPUS Import Failed: {str(e)}"
+            print(error_message)
+            traceback.print_exc() # Print full traceback to Houdini console
+            # Re-raise to be caught by execute_command and sent back as standard error
+            raise Exception(error_message) from e
+
+        finally:
+            # --- Cleanup ---
+            # Only delete the downloaded zip file, keep the extracted contents
+            # as the gltf_hierarchy SOP needs to reference them.
+            if zip_filepath and os.path.exists(zip_filepath):
+                try:
+                    os.remove(zip_filepath)
+                    print(f"Cleaned up temporary zip file: {zip_filepath}")
+                except Exception as cleanup_zip_e:
+                    print(f"Warning: Failed to clean up temporary zip file {zip_filepath}: {cleanup_zip_e}")
+
+            # Keep the temp_dir itself and the extracted folder for now
+            # If keeping the temp dir is problematic, we could copy the needed files elsewhere
+            # before deleting the temp_dir.
+            # if temp_dir and os.path.exists(temp_dir):
+            #     try:
+            #         shutil.rmtree(temp_dir)
+            #         print(f"Cleaned up temporary directory: {temp_dir}")
+            #     except Exception as cleanup_e:
+            #         print(f"Warning: Failed to clean up temporary directory {temp_dir}: {cleanup_e}")
+
+    # -------------------------------------------------------------------------
+    # NEW Render Command Handlers (using HoudiniMCPRender.py)
+    # -------------------------------------------------------------------------
+    # def _check_render_lib(self):
+    #     """Helper to check if the render library was imported."""
+    #     if HMCPLib is None:
+    #         raise RuntimeError("HoudiniMCPRender library not available. Cannot execute render commands.")
+
+    def _process_rendered_image(
+        self,
+        filepath,
+        camera_path=None,
+        view_name=None,
+        cleanup=False,
+    ):
+        """
+        Helper to read, encode, get metadata, and clean up a rendered image file.
+        Returns a dictionary compatible with the expected tool output.
+        """
+        if not filepath or not os.path.exists(filepath):
+            return {"status": "error", "message": f"Rendered file not found: {filepath}", "origin": "_process_rendered_image"}
+
+
+        # Determine format from extension
+        _, ext = os.path.splitext(filepath)
+        format = ext[1:].lower() if ext else 'unknown'
+
+        # Get resolution from the camera if possible
+        resolution = [0, 0]
+        if camera_path:
+                cam_node = hou.node(camera_path)
+                if cam_node and cam_node.parm("resx") and cam_node.parm("resy"):
+                    resolution = [cam_node.parm("resx").eval(), cam_node.parm("resy").eval()]
+                else: # Fallback for camera not found or no res parms
+                    print(f"Warning: Could not get resolution from camera {camera_path}")
+                    # Could try to get from image header, but complex. Returning 0,0
+                    pass
+
+        # Read file and encode
+        with open(filepath, "rb") as image_file:
+            encoded_string = base64.b64encode(image_file.read()).decode('utf-8')
+        if cleanup:
+            os.remove(filepath)
+
+        result_data = {
+            "status": "success",
+            "format": format,
+            "resolution": resolution,
+            "image_base64": encoded_string,
+            "filepath_on_server": None if cleanup else filepath,
+            "source_removed": bool(cleanup),
+        }
+        if view_name:
+                result_data["view_name"] = view_name
+
+        return result_data
+
+        # except Exception as e:
+        #     error_message = f"Failed to process rendered image {filepath}: {str(e)}"
+        #     print(error_message)
+        #     traceback.print_exc()
+        #     return {"status": "error", "message": error_message, "origin": "_process_rendered_image"}
+        # finally:
+        #     # Clean up the temporary file
+        #     if os.path.exists(filepath):
+        #         try:
+        #             os.remove(filepath)
+        #             print(f"Cleaned up temporary render file: {filepath}")
+        #         except Exception as cleanup_e:
+        #             print(f"Warning: Failed to clean up temporary render file {filepath}: {cleanup_e}")
+
+    def handle_render_single_view(self, orthographic=False, rotation=(0, 90, 0), render_path=None, render_engine="opengl", karma_engine="cpu"):
+        """Handles the 'render_single_view' command."""
+        # self._check_render_lib()
+
+        # Use a temporary directory for the render output
+        if not render_path:
+            render_path = tempfile.gettempdir()
+
+        try:
+            # Ensure rotation is a tuple
+            if isinstance(rotation, list): rotation = tuple(rotation)
+
+            print(f"Calling HoudiniMCPRender.render_single_view with rotation={rotation}, ortho={orthographic}, engine={render_engine}...")
+            filepath = render_single_view(
+                orthographic=orthographic,
+                rotation=rotation,
+                render_path=render_path,
+                render_engine=render_engine,
+                karma_engine=karma_engine
+            )
+            print(f"render_single_view returned filepath: {filepath}")
+
+            # Process the result
+            # Determine camera path used (it's always /obj/MCP_CAMERA for this func)
+            camera_path = "/obj/MCP_CAMERA"
+            return self._process_rendered_image(filepath, camera_path)
+
+        except Exception as e:
+            error_message = f"Render Single View Failed: {str(e)}"
+            print(error_message)
+            traceback.print_exc()
+            return {"status": "error", "message": error_message, "origin": "handle_render_single_view"}
+
+    def handle_render_quad_view(self, orthographic=True, render_path=None, render_engine="opengl", karma_engine="cpu"):
+        """Handles the 'render_quad_view' command."""
+        # self._check_render_lib()
+
+        if not render_path:
+            render_path = tempfile.gettempdir()
+
+        try:
+            print(f"Calling HoudiniMCPRender.render_quad_view with ortho={orthographic}, engine={render_engine}...")
+            filepaths = render_quad_view(
+                orthographic=orthographic,
+                render_path=render_path,
+                render_engine=render_engine,
+                karma_engine=karma_engine
+            )
+            print(f"render_quad_view returned filepaths: {filepaths}")
+
+            # Process each resulting file
+            results = []
+            camera_path = "/obj/MCP_CAMERA" # Same camera is reused and modified
+            for fp in filepaths:
+                # Extract view name from filename if possible (e.g., MCP_OGL_RENDER_front_ortho.jpg -> front)
+                view_name = None
+                try:
+                     filename = os.path.basename(fp)
+                     parts = filename.split('_')
+                     if len(parts) > 2: # Look for the part after engine/render type
+                         view_name = parts[2]
+                except:
+                     pass # Ignore errors extracting view name
+
+                results.append(self._process_rendered_image(fp, camera_path, view_name))
+
+            failures = [
+                result
+                for result in results
+                if isinstance(result, dict) and result.get("status") == "error"
+            ]
+            if failures:
+                return failure(
+                    "quad_render_incomplete",
+                    f"{len(failures)} of {len(results)} quad views failed.",
+                    origin="houdini.render_quad_view",
+                    details={
+                        "failed_views": failures,
+                        "successful_view_count": len(results) - len(failures),
+                    },
+                    suggestion="Inspect the failed view errors, correct the render setup, and retry.",
+                )
+
+            return {"status": "success", "results": results}
+
+        except Exception as e:
+            error_message = f"Render Quad View Failed: {str(e)}"
+            print(error_message)
+            traceback.print_exc()
+            return {"status": "error", "message": error_message, "origin": "handle_render_quad_view"}
+
+    def handle_render_specific_camera(self, camera_path, render_path=None, render_engine="opengl", karma_engine="cpu"):
+        """Handles the 'render_specific_camera' command."""
+        # self._check_render_lib()
+
+        if not render_path:
+            render_path = tempfile.gettempdir()
+
+        if not camera_path or not hou.node(camera_path):
+             return {"status": "error", "message": f"Camera path '{camera_path}' is invalid or node not found.", "origin": "handle_render_specific_camera"}
+
+        try:
+            print(f"Calling HoudiniMCPRender.render_specific_camera for camera={camera_path}, engine={render_engine}...")
+            filepath = render_specific_camera(
+                camera_path=camera_path,
+                render_path=render_path,
+                render_engine=render_engine,
+                karma_engine=karma_engine
+            )
+            print(f"render_specific_camera returned filepath: {filepath}")
+
+            # Process the result, using the provided camera_path
+            return self._process_rendered_image(filepath, camera_path)
+
+        except Exception as e:
+            error_message = f"Render Specific Camera Failed: {str(e)}"
+            print(error_message)
+            traceback.print_exc()
+            return {"status": "error", "message": error_message, "origin": "handle_render_specific_camera"}
+
+    def capture_viewport_screenshot(
+        self,
+        output_dir=None,
+        width=960,
+        height=540,
+        beauty_pass=False,
+    ):
+        """Capture the active Houdini Scene View without changing the scene.
+
+        This uses a one-frame flipbook of the active viewport, so it records the
+        artist's actual framing and, by default, selection/highlight overlays.
+        It is intended as a compact visual checkpoint after scene edits.
+        """
+        if not hou.isUIAvailable():
+            raise RuntimeError("Viewport capture requires an interactive Houdini UI session.")
+        if width < 2 or height < 2:
+            raise ValueError("width and height must both be at least 2 pixels")
+
+        scene_viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+        if scene_viewer is None:
+            raise RuntimeError("No Scene View pane is available for viewport capture.")
+
+        viewport = scene_viewer.curViewport()
+        if viewport is None:
+            raise RuntimeError("No active geometry viewport is available for capture.")
+
+        capture_dir = output_dir or tempfile.gettempdir()
+        os.makedirs(capture_dir, exist_ok=True)
+        frame = int(round(hou.frame()))
+        output_pattern = os.path.join(
+            capture_dir,
+            f"houdinilens_viewport_{uuid.uuid4().hex}_$F4.png",
+        )
+
+        settings = scene_viewer.flipbookSettings().stash()
+        settings.outputToMPlay(False)
+        settings.output(output_pattern)
+        settings.frameRange((frame, frame))
+        settings.useResolution(True)
+        settings.resolution((int(width), int(height)))
+        settings.beautyPassOnly(bool(beauty_pass))
+
+        scene_viewer.flipbook(viewport, settings)
+        output_path = hou.expandStringAtFrame(output_pattern, frame)
+        if not os.path.exists(output_path):
+            raise RuntimeError(f"Viewport capture did not produce an image: {output_path}")
+
+        result = self._process_rendered_image(
+            output_path,
+            camera_path=None,
+            cleanup=True,
+        )
+        result.update({
+            "resolution": [int(width), int(height)],
+            "viewport": viewport.name(),
+            "frame": frame,
+            "beauty_pass": bool(beauty_pass),
+        })
+        return result
+
+    # -------------------------------------------------------------------------
+    # Existing Placeholder asset library methods
+    # -------------------------------------------------------------------------
+    def get_asset_categories(self):
+        """Placeholder for an asset library feature (e.g., Poly Haven)."""
+        return {"error": "get_asset_categories not implemented"}
+
+    def search_assets(self):
+        """Placeholder for asset search logic."""
+        return {"error": "search_assets not implemented"}
+
+    def import_asset(self):
+        """Placeholder for asset import logic."""
+        return {"error": "import_asset not implemented"}
