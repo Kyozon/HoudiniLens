@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import difflib
+import hashlib
 from collections import deque
 from datetime import datetime, timezone
 try:
@@ -24,7 +25,11 @@ import base64 # Added for encoding
 import zipfile
 from urllib.parse import urlparse
 import uuid # For unique temp dirs and file processing
+from collections import OrderedDict
+from .houdinilens_transport import JsonStreamDecoder, encode_frame
 from .houdinilens_contracts import failure, find_non_finite_numbers, paginate, success
+from .houdinilens_graph import GraphPatchMixin
+from .houdinilens_hda import HdaInspectionMixin
 
 # --- NEW: Import render functions ---
 # try:
@@ -38,11 +43,23 @@ print("HoudiniMCPRender module loaded successfully.")
 
 # Info about the extension (optional metadata)
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (1, 0, 0)
+EXTENSION_VERSION = (1, 1, 0)
 EXTENSION_DESCRIPTION = "Inspect, edit, validate, and review live Houdini sessions via MCP"
 
-class HoudiniMCPServer:
+class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
     MAX_RETAINED_JOBS = 50
+    MAX_CLIENTS = 16
+    MAX_RETAINED_OPERATIONS = 256
+    MAX_OPERATION_BYTES = 16 * 1024 * 1024
+    MAX_OPERATION_IDS = 10000
+    MUTATING_COMMANDS = frozenset({
+        "create_node", "modify_node", "delete_node", "set_parameters",
+        "connect_nodes", "layout_children", "layout_graph", "set_flags",
+        "execute_code", "set_material", "import_opus_url",
+        "render_single_view", "render_quad_view", "render_specific_camera",
+        "capture_viewport_screenshot", "start_job", "cancel_job",
+        "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
+    })
 
     def __init__(self, host='localhost', port=None):
         self.host = host
@@ -50,10 +67,15 @@ class HoudiniMCPServer:
         self.running = False
         self.socket = None
         self.client = None
+        self.clients = {}
+        self.operation_lock = threading.RLock()
+        self.operation_ledger = OrderedDict()
+        self.operation_history = {}
+        self.operation_bytes = 0
         self.status_socket = None
         self.status_thread = None
         self.status_running = False
-        self.buffer = b''  # Buffer for incomplete data
+        self.buffer = b''  # Kept for compatibility with older callers/tests.
         self.timer = None
         self.jobs = {}
         self.job_queue = deque()
@@ -68,7 +90,7 @@ class HoudiniMCPServer:
 
         try:
             self.socket.bind((self.host, self.port))
-            self.socket.listen(1)
+            self.socket.listen(self.MAX_CLIENTS)
             self.socket.setblocking(False)
             self._start_status_server()
 
@@ -93,6 +115,12 @@ class HoudiniMCPServer:
             self.socket.close()
         if self.client:
             self.client.close()
+        for client in list(self.clients):
+            try:
+                client.close()
+            except OSError:
+                pass
+        self.clients.clear()
         if self.status_socket:
             self.status_socket.close()
         if (
@@ -112,7 +140,7 @@ class HoudiniMCPServer:
         self.status_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.status_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.status_socket.bind((self.host, self.port + 1))
-        self.status_socket.listen(4)
+        self.status_socket.listen(self.MAX_CLIENTS)
         self.status_socket.settimeout(0.25)
         self.status_running = True
         self.status_thread = threading.Thread(
@@ -132,28 +160,35 @@ class HoudiniMCPServer:
             except OSError:
                 break
 
-            client.settimeout(0.25)
-            buffer = b""
-            try:
-                while self.status_running:
-                    try:
-                        data = client.recv(8192)
-                    except socket.timeout:
-                        continue
-                    if not data:
-                        break
-                    buffer += data
-                    try:
-                        command = json.loads(buffer.decode("utf-8"))
-                    except json.JSONDecodeError:
-                        continue
-                    buffer = b""
+            threading.Thread(
+                target=self._serve_status_client,
+                args=(client,),
+                name="HoudiniLensStatusClient",
+                daemon=True,
+            ).start()
+
+    def _serve_status_client(self, client):
+        client.settimeout(0.25)
+        decoder = JsonStreamDecoder()
+        framed = None
+        try:
+            while self.status_running:
+                try:
+                    data = client.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                if framed is None:
+                    framed = not (data[:1] in (b"{", b"["))
+                for command in decoder.feed(data):
                     response = self._execute_status_command(command)
-                    client.sendall(json.dumps(response, default=str).encode("utf-8"))
-            except (ConnectionError, OSError):
-                pass
-            finally:
-                client.close()
+                    payload = encode_frame(response) if framed else json.dumps(response, default=str).encode("utf-8")
+                    client.sendall(payload)
+        except (ConnectionError, OSError, ValueError, UnicodeError):
+            pass
+        finally:
+            client.close()
 
     def _execute_status_command(self, command):
         handlers = {
@@ -161,6 +196,7 @@ class HoudiniMCPServer:
             "get_job_result": self.get_job_result,
             "cancel_job": self.cancel_job,
             "list_jobs": self.list_jobs,
+            "get_operation_status": self.get_operation_status,
         }
         cmd_type = command.get("type")
         handler = handlers.get(cmd_type)
@@ -193,47 +229,56 @@ class HoudiniMCPServer:
             return
 
         try:
-            # Accept new connections if we don't already have a client
-            if not self.client and self.socket:
+            # Accept several clients, but execute every command in this Qt
+            # callback so all HOM access remains serialized on Houdini's thread.
+            while self.socket and len(self.clients) < self.MAX_CLIENTS:
                 try:
-                    self.client, address = self.socket.accept()
-                    self.client.setblocking(False)
+                    client, address = self.socket.accept()
+                    client.setblocking(False)
+                    self.clients[client] = {"decoder": JsonStreamDecoder(), "out": bytearray(), "framed": None}
                     print(f"Connected to client: {address}")
                 except BlockingIOError:
-                    pass  # No connection waiting
+                    break
                 except Exception as e:
                     print(f"Error accepting connection: {str(e)}")
+                    break
 
-            # Process data from existing client
-            if self.client:
+            for client, state in list(self.clients.items()):
                 try:
-                    data = self.client.recv(8192)
-                    if data:
-                        self.buffer += data
+                    # Drain pending output first; retain any partial write.
+                    if state["out"]:
                         try:
-                            # Attempt to parse JSON
-                            command = json.loads(self.buffer.decode('utf-8'))
-                            # If successful, clear the buffer and process
-                            self.buffer = b''
-                            response = self.execute_command(command)
-                            response_json = json.dumps(response, default=str)
-                            self.client.sendall(response_json.encode('utf-8'))
-                        except json.JSONDecodeError:
-                            # Incomplete data; keep appending to buffer
+                            written = client.send(state["out"])
+                            del state["out"][:written]
+                        except BlockingIOError:
                             pass
-                    else:
-                        # Connection closed by client
-                        print("Client disconnected")
-                        self.client.close()
-                        self.client = None
-                        self.buffer = b''
+                    data = client.recv(65536)
+                    if not data:
+                        raise ConnectionError("client disconnected")
+                    if state["framed"] is None:
+                        state["framed"] = not (data[:1] in (b"{", b"["))
+                    for command in state["decoder"].feed(data):
+                        response = self.execute_command(command)
+                        payload = encode_frame(response) if state["framed"] else json.dumps(response, default=str).encode("utf-8")
+                        if len(state["out"]) + len(payload) > 64 * 1024 * 1024:
+                            raise ValueError("pending response exceeds maximum buffer")
+                        state["out"].extend(payload)
+                    if state["out"]:
+                        try:
+                            written = client.send(state["out"])
+                            del state["out"][:written]
+                        except BlockingIOError:
+                            pass
                 except BlockingIOError:
-                    pass  # No data available
-                except Exception as e:
-                    print(f"Error receiving data: {str(e)}")
-                    self.client.close()
-                    self.client = None
-                    self.buffer = b''
+                    continue
+                except (ConnectionError, OSError, ValueError, UnicodeError) as e:
+                    print(f"Closing HoudiniLens client: {e}")
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+                    self.clients.pop(client, None)
+            self.client = next(iter(self.clients), None)
 
             self._process_next_job()
         except Exception as e:
@@ -245,6 +290,79 @@ class HoudiniMCPServer:
 
     def execute_command(self, command):
         """Entry point for executing a JSON command from the client."""
+        if not isinstance(command, dict) or not isinstance(command.get("params", {}), dict):
+            return failure("invalid_command", "Expected an object with object parameters.", origin="houdini.transport")
+        request_id = command.get("request_id") if isinstance(command, dict) else None
+        command_type = command.get("type") if isinstance(command, dict) else None
+        if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 128):
+            return failure("invalid_request_id", "request_id must be a string of 1–128 characters.", origin="houdini.transport")
+        if request_id and command_type in self.MUTATING_COMMANDS:
+            payload_hash = hashlib.sha256(json.dumps(
+                {"type": command_type, "params": command.get("params", {})},
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")).hexdigest()
+            with self.operation_lock:
+                previous = self.operation_ledger.get(request_id)
+                if previous:
+                    self.operation_ledger.move_to_end(request_id)
+                    if previous["payload"] != payload_hash:
+                        return failure(
+                            "request_id_conflict",
+                            "This request ID was already used with a different command payload.",
+                            origin="houdini.transport",
+                            retryable=False,
+                            details={"request_id": request_id},
+                        )
+                    if previous["state"] == "completed":
+                        return previous["response"]
+                    return failure(
+                        "outcome_unknown",
+                        "The operation is still recorded as in progress; reconcile its status before taking further action.",
+                        origin="houdini.transport",
+                        retryable=False,
+                        details={"request_id": request_id, "state": "in_progress"},
+                    )
+                if request_id in self.operation_history:
+                    return failure(
+                        "operation_result_expired",
+                        "This request was already executed, but its result expired. It will not be executed again.",
+                        origin="houdini.transport",
+                        details={"request_id": request_id, "outcome_unknown": True},
+                    )
+                if len(self.operation_history) >= self.MAX_OPERATION_IDS:
+                    return failure(
+                        "operation_ledger_full", "Reload the bridge before submitting more mutations.",
+                        origin="houdini.transport", details={"request_id": request_id, "applied": False},
+                    )
+                self.operation_history[request_id] = payload_hash
+                self.operation_ledger[request_id] = {
+                    "payload": payload_hash,
+                    "state": "in_progress",
+                    "response": None,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            response = self._run_command_safely(command)
+            if isinstance(response, dict):
+                response.setdefault("request_id", request_id)
+            with self.operation_lock:
+                entry = self.operation_ledger.get(request_id)
+                if entry:
+                    entry["state"] = "completed"
+                    entry["response"] = response
+                    entry["response_bytes"] = len(json.dumps(response, default=str).encode("utf-8"))
+                    self.operation_bytes += entry["response_bytes"]
+                    entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    self.operation_ledger.move_to_end(request_id)
+                    while (len(self.operation_ledger) > self.MAX_RETAINED_OPERATIONS
+                           or self.operation_bytes > self.MAX_OPERATION_BYTES):
+                        _, expired = self.operation_ledger.popitem(last=False)
+                        self.operation_bytes -= expired.get("response_bytes", 0)
+            return response
+        return self._run_command_safely(command)
+
+    def _run_command_safely(self, command):
         try:
             return self._execute_command_internal(command)
         except Exception as e:
@@ -258,6 +376,31 @@ class HoudiniMCPServer:
                 suggestion="Inspect the target with discovery tools, correct the arguments, and retry.",
             )
 
+    def get_operation_status(self, request_id):
+        """Return an immutable snapshot suitable for the status worker thread."""
+        with self.operation_lock:
+            entry = self.operation_ledger.get(request_id)
+            if entry is None:
+                return {
+                    "request_id": request_id,
+                    "state": "expired" if request_id in self.operation_history else "unknown",
+                    "outcome_unknown": True,
+                    "retryable": False,
+                    "message": "No retained outcome is available; do not repeat the mutation without reconciling the scene.",
+                }
+            snapshot = {
+                "request_id": request_id,
+                "state": entry["state"],
+                "updated_at": entry["updated_at"],
+            }
+            if entry["state"] == "completed":
+                snapshot["response"] = entry["response"]
+                snapshot["outcome_unknown"] = False
+            else:
+                snapshot["outcome_unknown"] = True
+                snapshot["retryable"] = False
+            return snapshot
+
     def _execute_command_internal(self, command):
         """
         Internal dispatcher that looks up 'cmd_type' from the JSON,
@@ -268,6 +411,13 @@ class HoudiniMCPServer:
 
         # Always-available handlers
         handlers = {
+            "inspect_hda": self.inspect_hda,
+            "create_hda_from_subnet": self.create_hda_from_subnet,
+            "get_session_capabilities": self.get_session_capabilities,
+            "get_graph_revision": self.get_graph_revision,
+            "apply_graph_patch": self.apply_graph_patch,
+            "get_patch_status": self.get_patch_status,
+            "get_operation_status": self.get_operation_status,
             "get_scene_info": self.get_scene_info,
             "get_current_context": self.get_current_context,
             "get_selection": self.get_selection,
@@ -328,6 +478,15 @@ class HoudiniMCPServer:
         print(f"Handler execution complete for {cmd_type}")
         if isinstance(result, dict) and result.get("status") == "error":
             return result
+        if isinstance(result, dict) and result.get("operation_id") and result.get("state") in {
+            "preflight_failed", "conflict", "rolled_back", "partial",
+        }:
+            return failure(
+                "graph_patch_" + result["state"],
+                result.get("error", "The graph change did not complete."),
+                origin="houdini.graph", details=result,
+                suggestion="Inspect the reported state and current revision before preparing a new patch.",
+            )
         return success(result)
 
     # -------------------------------------------------------------------------
@@ -368,15 +527,22 @@ class HoudiniMCPServer:
             for job in terminal_jobs[:excess]:
                 self.jobs.pop(job["job_id"], None)
 
-    def start_job(self, operation, parameters=None):
-        """Queue a supported long-running Houdini operation and return immediately."""
-        operations = {
+    def _job_operations(self):
+        """One allowlist shared by submission and execution."""
+        return {
             "render_single_view": self.handle_render_single_view,
             "render_quad_view": self.handle_render_quad_view,
             "render_specific_camera": self.handle_render_specific_camera,
             "capture_viewport_screenshot": self.capture_viewport_screenshot,
             "import_opus_url": self.handle_import_opus_url,
+            "get_cook_diagnostics": self.get_cook_diagnostics,
+            "get_geometry_summary": self.get_geometry_summary,
+            "validate_node": self.validate_node,
         }
+
+    def start_job(self, operation, parameters=None):
+        """Queue a supported main-thread operation; this does not run HOM in a worker."""
+        operations = self._job_operations()
         if operation not in operations:
             raise ValueError(
                 f"Operation '{operation}' is not job-capable. "
@@ -395,6 +561,9 @@ class HoudiniMCPServer:
                 "parameters": parameters or {},
                 "state": "queued",
                 "progress": 0,
+                "phase": "queued",
+                "execution": "houdini_main_thread",
+                "cancellation": "queued_only",
                 "message": "Queued for execution on Houdini's main thread.",
                 "created_at": now,
                 "updated_at": now,
@@ -420,17 +589,12 @@ class HoudiniMCPServer:
             if job is None:
                 return
 
-            operations = {
-                "render_single_view": self.handle_render_single_view,
-                "render_quad_view": self.handle_render_quad_view,
-                "render_specific_camera": self.handle_render_specific_camera,
-                "capture_viewport_screenshot": self.capture_viewport_screenshot,
-                "import_opus_url": self.handle_import_opus_url,
-            }
+            operations = self._job_operations()
             self.active_job_id = job_id
             job.update({
                 "state": "running",
-                "progress": 10,
+                "progress": None,
+                "phase": job["operation"],
                 "message": "Executing in Houdini.",
                 "updated_at": self._utc_now(),
                 "can_cancel": False,
@@ -444,6 +608,7 @@ class HoudiniMCPServer:
                 if isinstance(result, dict) and result.get("status") == "error":
                     job.update({
                         "state": "failed",
+                        "phase": "failed",
                         "progress": 100,
                         "message": "Houdini operation failed.",
                         "error": result.get("error") or result,
@@ -451,6 +616,7 @@ class HoudiniMCPServer:
                 else:
                     job.update({
                         "state": "completed",
+                        "phase": "completed",
                         "progress": 100,
                         "message": "Completed successfully.",
                         "result": result,
@@ -459,6 +625,7 @@ class HoudiniMCPServer:
             with self.job_lock:
                 job.update({
                     "state": "failed",
+                    "phase": "failed",
                     "progress": 100,
                     "message": "Houdini operation failed.",
                     "error": {
@@ -516,6 +683,7 @@ class HoudiniMCPServer:
             if job["state"] == "queued":
                 job.update({
                     "state": "cancelled",
+                    "phase": "cancelled",
                     "progress": 100,
                     "message": "Cancelled before execution.",
                     "updated_at": self._utc_now(),
@@ -761,16 +929,40 @@ class HoudiniMCPServer:
             if not node:
                 raise ValueError(f"Node not found: {path}")
             parameters = []
+            # Build/filter/page lightweight metadata before evaluating live values.
+            # Evaluation can invoke expressions and is needlessly expensive on large HDAs.
+            live_parms = []
+            search_lower = search.lower() if search else None
             for parm in node.parms():
-                snapshot = self._parm_template_snapshot(parm.parmTemplate())
+                template = parm.parmTemplate()
+                snapshot = self._parm_template_snapshot(template)
+                snapshot["name"] = parm.name()
+                tuple_object = self._safe_call(parm, "tuple")
+                snapshot["tuple_name"] = self._safe_metadata(tuple_object, "name") if tuple_object else template.name()
+                snapshot["component_index"] = self._safe_metadata(parm, "componentIndex")
+                if search_lower and search_lower not in " ".join([
+                    snapshot.get("name", ""), snapshot.get("label", ""),
+                    snapshot.get("help", ""),
+                ]).lower():
+                    continue
+                live_parms.append((snapshot, parm))
+            live_parms.sort(key=lambda item: item[0]["name"].lower())
+            page = paginate([item[0] for item in live_parms], offset=offset, limit=limit)
+            page_names = {item["name"] for item in page["items"]}
+            for snapshot, parm in live_parms:
+                if snapshot["name"] not in page_names:
+                    continue
                 snapshot.update({
                     "value": self._safe_metadata(parm, "eval"),
                     "raw_value": self._safe_metadata(parm, "rawValue"),
                     "disabled": self._safe_metadata(parm, "isDisabled", False),
                     "locked": self._safe_metadata(parm, "isLocked", False),
-                    "has_expression": self._safe_metadata(parm, "expression") is not None,
+                    "expression": self._safe_metadata(parm, "expression"),
+                    "expression_language": self._enum_name(self._safe_metadata(parm, "expressionLanguage")),
                 })
                 parameters.append(snapshot)
+            parameter_page = page
+            parameter_page["items"] = parameters
             source = {"path": node.path(), "node_type": node.type().name()}
         else:
             resolved = self._resolve_node_type(node_type, category)
@@ -782,7 +974,7 @@ class HoudiniMCPServer:
                 "category": resolved.category().name(),
             }
 
-        if search:
+        if not path and search:
             search_lower = search.lower()
             parameters = [
                 parameter
@@ -793,8 +985,11 @@ class HoudiniMCPServer:
                     parameter.get("help", ""),
                 ]).lower()
             ]
-        parameters.sort(key=lambda item: item["name"].lower())
-        result = paginate(parameters, offset=offset, limit=limit)
+        if path:
+            result = parameter_page
+        else:
+            parameters.sort(key=lambda item: item["name"].lower())
+            result = paginate(parameters, offset=offset, limit=limit)
         result["source"] = source
         return result
 
@@ -1016,15 +1211,16 @@ class HoudiniMCPServer:
     # Cook and Geometry Validation
     # -------------------------------------------------------------------------
 
-    def _cook_diagnostics(self, node, force=False):
+    def _cook_diagnostics(self, node, force=False, cook=True):
         cook_exception = None
-        try:
-            node.cook(force=bool(force))
-        except Exception as exc:
-            cook_exception = {
-                "type": type(exc).__name__,
-                "message": str(exc),
-            }
+        if cook:
+            try:
+                node.cook(force=bool(force))
+            except Exception as exc:
+                cook_exception = {
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                }
 
         errors = list(self._safe_metadata(node, "errors", ()) or ())
         warnings = list(self._safe_metadata(node, "warnings", ()) or ())
@@ -1034,6 +1230,7 @@ class HoudiniMCPServer:
             "path": node.path(),
             "type": node.type().name(),
             "forced": bool(force),
+            "cooked": bool(cook),
             "errors": errors,
             "warnings": warnings,
             "error_count": len(errors),
@@ -1045,12 +1242,12 @@ class HoudiniMCPServer:
             "passed": not errors,
         }
 
-    def get_cook_diagnostics(self, path, force=False):
+    def get_cook_diagnostics(self, path, force=False, cook=True):
         """Cook a node and return errors, warnings, and cook-state metadata."""
         node = hou.node(path)
         if not node:
             raise ValueError(f"Node not found: {path}")
-        return self._cook_diagnostics(node, force=force)
+        return self._cook_diagnostics(node, force=force, cook=cook)
 
     def _geometry_node(self, node):
         geometry_method = getattr(node, "geometry", None)
@@ -1066,9 +1263,10 @@ class HoudiniMCPServer:
             "Target a SOP node or an object with a display SOP."
         )
 
-    def _attribute_snapshot(self, attribute):
+    def _attribute_snapshot(self, attribute, attribute_class=None):
         return {
             "name": attribute.name(),
+            "class": attribute_class,
             "data_type": self._enum_name(attribute.dataType()),
             "size": self._safe_metadata(attribute, "size"),
             "type_info": self._enum_name(self._safe_metadata(attribute, "typeInfo")),
@@ -1082,62 +1280,132 @@ class HoudiniMCPServer:
             "element_count": len(elements),
         }
 
+    def _geometry_iter(self, geometry, scope):
+        method = getattr(geometry, {"point": "iterPoints", "primitive": "iterPrims"}.get(scope, ""), None)
+        if callable(method):
+            return method()
+        if scope == "point":
+            return iter(geometry.points())
+        if scope == "primitive":
+            return iter(geometry.prims())
+        def iter_vertices():
+            for primitive in self._geometry_iter(geometry, "primitive"):
+                method = getattr(primitive, "iterVertices", None)
+                yield from method() if callable(method) else primitive.vertices()
+        return iter_vertices()
+
+    def _geometry_count(self, geometry, scope):
+        intrinsic = {"point": "pointcount", "primitive": "primitivecount", "vertex": "vertexcount"}[scope]
+        method = getattr(geometry, "intrinsicValue", None)
+        if callable(method):
+            try:
+                value = method(intrinsic)
+                if value is not None:
+                    return int(value)
+            except Exception:
+                pass
+        if scope == "point":
+            return len(geometry.points())
+        if scope == "primitive":
+            return len(geometry.prims())
+        return sum(len(primitive.vertices()) for primitive in geometry.prims())
+
     def _numeric_integrity(self, geometry, max_elements=10000):
-        vertices = (
-            vertex
-            for primitive in geometry.prims()
-            for vertex in primitive.vertices()
-        )
+        if max_elements < 1:
+            raise ValueError("max_elements must be at least 1")
         scope_specs = (
-            ("point", geometry.pointAttribs(), geometry.points()),
-            ("primitive", geometry.primAttribs(), geometry.prims()),
-            ("vertex", geometry.vertexAttribs(), vertices),
+            ("point", geometry.pointAttribs()),
+            ("primitive", geometry.primAttribs()),
+            ("vertex", geometry.vertexAttribs()),
         )
         invalid = []
+        invalid_count = 0
         scanned_values = 0
         truncated = False
+        coverage = {}
+        unreadable_values = 0
 
-        for scope, attributes, elements in scope_specs:
+        for scope, attributes in scope_specs:
+            expected_elements = self._geometry_count(geometry, scope)
+            scanned_elements = 0
             numeric_attributes = [
                 attribute
                 for attribute in attributes
                 if self._enum_name(attribute.dataType()) in {"Float", "Int"}
             ]
-            for element_index, element in enumerate(elements):
+            if not numeric_attributes:
+                coverage[scope] = {
+                    "scanned_elements": expected_elements,
+                    "total_elements": expected_elements,
+                    "complete": True,
+                }
+                continue
+            for element_index, element in enumerate(self._geometry_iter(geometry, scope)):
                 if element_index >= max_elements:
                     truncated = True
                     break
+                scanned_elements += 1
                 for attribute in numeric_attributes:
                     try:
                         value = element.attribValue(attribute)
                     except Exception:
+                        unreadable_values += 1
                         continue
                     scanned_values += 1
-                    invalid.extend(find_non_finite_numbers(
+                    found = find_non_finite_numbers(
                         value,
                         f"{scope}[{element_index}].{attribute.name()}",
-                    ))
+                    )
+                    invalid_count += len(found)
+                    invalid.extend(found[:max(0, 100 - len(invalid))])
+            scope_truncated = expected_elements > scanned_elements
+            truncated = truncated or scope_truncated
+            coverage[scope] = {
+                "scanned_elements": scanned_elements,
+                "total_elements": expected_elements,
+                "complete": not scope_truncated,
+            }
 
+        detail_unreadable = 0
         for attribute in geometry.globalAttribs():
             if self._enum_name(attribute.dataType()) not in {"Float", "Int"}:
                 continue
             try:
                 value = geometry.attribValue(attribute)
             except Exception:
+                unreadable_values += 1
+                detail_unreadable += 1
                 continue
             scanned_values += 1
-            invalid.extend(find_non_finite_numbers(
+            found = find_non_finite_numbers(
                 value,
                 f"detail.{attribute.name()}",
-            ))
+            )
+            invalid_count += len(found)
+            invalid.extend(found[:max(0, 100 - len(invalid))])
 
+        detail_attributes = [
+            attribute for attribute in geometry.globalAttribs()
+            if self._enum_name(attribute.dataType()) in {"Float", "Int"}
+        ]
+        coverage["detail"] = {
+            "scanned_elements": 1,
+            "total_elements": 1,
+            "complete": detail_unreadable == 0,
+        }
+
+        verdict = "fail" if invalid_count else ("inconclusive" if truncated or unreadable_values else "pass")
         return {
-            "passed": not invalid,
+            "verdict": verdict,
+            "passed": True if verdict == "pass" else False if verdict == "fail" else None,
             "invalid_values": invalid[:100],
-            "invalid_value_count": len(invalid),
+            "invalid_value_count": invalid_count,
             "scanned_values": scanned_values,
             "max_elements_per_scope": max_elements,
-            "truncated": truncated or len(invalid) > 100,
+            "truncated": truncated,
+            "coverage": coverage,
+            "unreadable_value_count": unreadable_values,
+            "complete": not truncated and unreadable_values == 0,
         }
 
     def _geometry_summary(self, node, include_numeric_check=True, max_elements=10000):
@@ -1152,10 +1420,10 @@ class HoudiniMCPServer:
         size = list(bbox.sizevec())
         center = list(bbox.center())
         attributes = {
-            "point": [self._attribute_snapshot(item) for item in geometry.pointAttribs()],
-            "primitive": [self._attribute_snapshot(item) for item in geometry.primAttribs()],
-            "vertex": [self._attribute_snapshot(item) for item in geometry.vertexAttribs()],
-            "detail": [self._attribute_snapshot(item) for item in geometry.globalAttribs()],
+            "point": [self._attribute_snapshot(item, "point") for item in geometry.pointAttribs()],
+            "primitive": [self._attribute_snapshot(item, "primitive") for item in geometry.primAttribs()],
+            "vertex": [self._attribute_snapshot(item, "vertex") for item in geometry.vertexAttribs()],
+            "detail": [self._attribute_snapshot(item, "detail") for item in geometry.globalAttribs()],
         }
         groups = {
             "point": [
@@ -1175,9 +1443,9 @@ class HoudiniMCPServer:
             "requested_path": node.path(),
             "geometry_path": geometry_node.path(),
             "topology": {
-                "points": len(geometry.points()),
-                "primitives": len(geometry.prims()),
-                "vertices": sum(len(primitive.vertices()) for primitive in geometry.prims()),
+                "points": self._geometry_count(geometry, "point"),
+                "primitives": self._geometry_count(geometry, "primitive"),
+                "vertices": self._geometry_count(geometry, "vertex"),
             },
             "bounds": {
                 "min": minimum,
@@ -1223,7 +1491,7 @@ class HoudiniMCPServer:
             "name": name,
             "expected": expected,
             "actual": actual,
-            "passed": bool(passed),
+            "passed": passed if passed is None else bool(passed),
         }
 
     def validate_node(self, path, expectations=None, force_cook=False, max_elements=10000):
@@ -1244,6 +1512,8 @@ class HoudiniMCPServer:
             "required_point_groups",
             "required_primitive_groups",
         }
+        if max_elements < 1:
+            raise ValueError("max_elements must be at least 1")
         expectations = expectations or {
             "no_errors": True,
             "no_invalid_numbers": True,
@@ -1322,12 +1592,17 @@ class HoudiniMCPServer:
 
             if "no_invalid_numbers" in expectations:
                 expected = bool(expectations["no_invalid_numbers"])
-                actual = geometry["numeric_integrity"]["passed"]
+                numeric = geometry["numeric_integrity"]
+                actual = numeric["verdict"]
+                assertion_passed = (
+                    None if actual == "inconclusive"
+                    else (actual == "pass") == expected
+                )
                 assertions.append(self._assertion(
                     "no_invalid_numbers",
                     expected,
                     actual,
-                    actual == expected,
+                    assertion_passed,
                 ))
             if "bounds_nonzero" in expectations:
                 expected = bool(expectations["bounds_nonzero"])
@@ -1335,9 +1610,9 @@ class HoudiniMCPServer:
                 assertions.append(self._assertion("bounds_nonzero", expected, actual, actual == expected))
 
             collection_checks = {
-                "required_point_attributes": attributes["point"],
-                "required_primitive_attributes": attributes["primitive"],
-                "required_detail_attributes": attributes["detail"],
+                "required_point_attributes": ("point", attributes["point"]),
+                "required_primitive_attributes": ("primitive", attributes["primitive"]),
+                "required_detail_attributes": ("detail", attributes["detail"]),
                 "required_point_groups": groups["point"],
                 "required_primitive_groups": groups["primitive"],
             }
@@ -1345,35 +1620,90 @@ class HoudiniMCPServer:
                 if name not in expectations:
                     continue
                 expected = list(expectations[name])
-                missing = sorted(set(expected) - available)
+                if name.endswith("_attributes"):
+                    scope, descriptors = available
+                    actual_items = {
+                        item["name"]: item for item in geometry["attributes"][scope]
+                    }
+                    normalized = [
+                        {"name": item} if isinstance(item, str) else dict(item)
+                        for item in expected
+                    ]
+                    missing = []
+                    mismatches = []
+                    for descriptor in normalized:
+                        attr_name = descriptor.get("name")
+                        actual_item = actual_items.get(attr_name)
+                        if actual_item is None:
+                            missing.append(attr_name)
+                            continue
+                        mismatch = {}
+                        expected_fields = (
+                            ("class", "class"),
+                            ("data_type", "data_type"),
+                            ("type", "data_type"),
+                            ("size", "size"),
+                            ("type_info", "type_info"),
+                            ("is_array", "is_array"),
+                        )
+                        for key, actual_key in expected_fields:
+                            if key in descriptor and descriptor[key] != actual_item.get(actual_key):
+                                mismatch[key] = {"expected": descriptor[key], "actual": actual_item.get(actual_key)}
+                        if mismatch:
+                            mismatches.append({"name": attr_name, "mismatches": mismatch})
+                    assertions.append(self._assertion(
+                        name, expected,
+                        {"available": sorted(actual_items), "missing": sorted(missing), "mismatches": mismatches},
+                        not missing and not mismatches,
+                    ))
+                    continue
+                available_names = available
+                missing = sorted(set(expected) - available_names)
                 assertions.append(self._assertion(
                     name,
                     expected,
-                    {"available": sorted(available), "missing": missing},
+                    {"available": sorted(available_names), "missing": missing},
                     not missing,
                 ))
 
         return {
             "path": node.path(),
-            "passed": all(assertion["passed"] for assertion in assertions),
+            "verdict": (
+                "fail" if any(assertion["passed"] is False for assertion in assertions)
+                else "inconclusive" if any(assertion["passed"] is None for assertion in assertions)
+                else "pass"
+            ),
+            "passed": (
+                False if any(assertion["passed"] is False for assertion in assertions)
+                else None if any(assertion["passed"] is None for assertion in assertions)
+                else True
+            ),
             "assertions": assertions,
             "cook": cook,
             "geometry": geometry,
             "geometry_error": geometry_error,
         }
 
-    def get_scene_info(self):
+    def get_scene_info(self, include_node_count=False):
         """Returns basic info about the current .hip file and a few top-level nodes."""
         hip_file = hou.hipFile.name()
         scene_info = {
             "name": os.path.basename(hip_file) if hip_file else "Untitled",
             "filepath": hip_file or "",
-            "node_count": len(hou.node("/").allSubChildren()),
+            "node_count": None,
+            "count_mode": "unavailable",
             "nodes": [],
             "fps": hou.fps(),
             "start_frame": hou.playbar.frameRange()[0],
             "end_frame": hou.playbar.frameRange()[1],
         }
+        if include_node_count:
+            scene_info["node_count"] = len(hou.node("/").allSubChildren())
+            scene_info["count_mode"] = "full_tree"
+        try:
+            scene_info["houdini_version"] = list(hou.applicationVersion())
+        except Exception:
+            scene_info["houdini_version"] = self._safe_metadata(hou, "applicationVersionString")
 
         root = hou.node("/")
         contexts = ["obj", "shop", "out", "ch", "vex", "stage"]
@@ -1396,60 +1726,71 @@ class HoudiniMCPServer:
         scene_info["nodes"] = top_nodes
         return scene_info
 
+    def get_session_capabilities(self):
+        """Return runtime facts and bridge operations available in this session."""
+        try:
+            houdini_version = list(hou.applicationVersion())
+        except Exception:
+            houdini_version = self._safe_metadata(hou, "applicationVersionString")
+        try:
+            qt_version = QtCore.qVersion()
+        except Exception:
+            qt_version = None
+        render_types = []
+        for name in ("opengl", "flipbook"):
+            try:
+                self._resolve_node_type(name, "Driver")
+                render_types.append(name)
+            except Exception:
+                continue
+        return {
+            "houdini_version": houdini_version,
+            "python_version": sys.version.split()[0],
+            "qt_version": qt_version,
+            "extension_version": list(EXTENSION_VERSION),
+            "protocol_version": 2,
+            "session_id": self._graph_session(),
+            "patch_scope": "direct_children",
+            "patch_recovery": "supported_graph_state_only",
+            "operations": sorted([
+                "get_scene_info", "get_current_context", "get_selection", "get_network",
+                "create_node", "modify_node", "delete_node", "get_node_info",
+                "set_parameters", "connect_nodes", "layout_children", "layout_graph",
+                "set_flags", "execute_code", "set_material", "list_node_types",
+                "get_node_type_schema", "list_parameters", "list_hdas",
+                "get_cook_diagnostics", "get_geometry_summary", "validate_node",
+                "get_session_capabilities", "get_graph_revision", "apply_graph_patch",
+                "get_patch_status", "get_operation_status", "start_job", "get_job_status",
+                "get_job_result", "cancel_job", "list_jobs",
+            ]),
+            "render_operator_presence": render_types,
+            "render_support_verified": False,
+            "hda_operations": ["inspect_hda", "create_hda_from_subnet"],
+        }
+
     def create_node(self, node_type, parent_path="/obj", name=None, position=None, parameters=None):
         """Creates a new node in the specified parent."""
-        try:
-            parent = hou.node(parent_path)
-            if not parent:
-                raise ValueError(f"Parent path not found: {parent_path}")
-
-            with hou.undos.group("HoudiniLens Create Node"):
-                node = parent.createNode(node_type, node_name=name)
-                if position and len(position) >= 2:
-                    node.setPosition([position[0], position[1]])
-                if parameters:
-                    missing = [
-                        parameter_name
-                        for parameter_name in parameters
-                        if node.parm(parameter_name) is None
-                    ]
-                    if missing:
-                        available = [parm.name() for parm in node.parms()]
-                        suggestions = {
-                            parameter_name: difflib.get_close_matches(
-                                parameter_name,
-                                available,
-                                n=3,
-                            )
-                            for parameter_name in missing
-                        }
-                        created_path = node.path()
-                        node.destroy()
-                        return failure(
-                            "parameters_not_found",
-                            f"Node creation was rolled back because parameters were not found: {', '.join(missing)}",
-                            origin="houdini.create_node",
-                            details={
-                                "node_type": node_type,
-                                "rolled_back_path": created_path,
-                                "missing": missing,
-                                "suggestions": suggestions,
-                            },
-                            suggestion="Call get_node_type_schema before creating the node, then retry with valid parameter names.",
-                        )
-                    for p_name, p_val in parameters.items():
-                        node.parm(p_name).set(p_val)
-
-            return {
-                "name": node.name(),
-                "path": node.path(),
-                "type": node.type().name(),
-                "position": list(node.position()),
-                "flags": self._node_flags(node),
-                "cook": self._cook_diagnostics(node, force=False),
-            }
-        except Exception as e:
-            raise Exception(f"Failed to create node: {str(e)}")
+        operations = [{
+            "op": "create", "alias": "created", "node_type": node_type,
+            "name": name, "parameters": parameters or {},
+        }]
+        if position is not None:
+            if not isinstance(position, (tuple, list)) or len(position) < 2:
+                raise ValueError("position must contain at least two coordinates")
+            operations[0]["position"] = position[:2]
+        result = self.apply_graph_patch(parent_path, operations)
+        if result.get("state") != "applied":
+            return result
+        path = result["changed_paths"][0]
+        node = hou.node(path)
+        return {
+            "name": node.name(),
+            "path": node.path(),
+            "type": node.type().name(),
+            "position": list(node.position()),
+            "flags": self._node_flags(node),
+            "cook": self._cook_diagnostics(node, force=False, cook=False),
+        }
 
     def modify_node(self, path, parameters=None, position=None, name=None):
         """Modifies an existing node."""
@@ -1457,50 +1798,35 @@ class HoudiniMCPServer:
         if not node:
             raise ValueError(f"Node not found: {path}")
 
-        changes = []
         old_name = node.name()
-        missing = [
-            parameter_name
-            for parameter_name in (parameters or {})
-            if node.parm(parameter_name) is None
-        ]
-        if missing:
-            available = [parm.name() for parm in node.parms()]
-            return failure(
-                "parameters_not_found",
-                f"No changes were made because parameters were not found: {', '.join(missing)}",
-                origin="houdini.modify_node",
-                details={
-                    "path": path,
-                    "missing": missing,
-                    "suggestions": {
-                        item: difflib.get_close_matches(item, available, n=3)
-                        for item in missing
-                    },
-                },
-                suggestion="Call list_parameters for this node and retry.",
-            )
-
-        with hou.undos.group("HoudiniLens Modify Node"):
-            if name and name != old_name:
-                node.setName(name)
-                changes.append(f"Renamed from {old_name} to {name}")
-
-            if position and len(position) >= 2:
-                node.setPosition([position[0], position[1]])
-                changes.append(f"Position set to {position}")
-
-            if parameters:
-                for p_name, p_val in parameters.items():
-                    parm = node.parm(p_name)
-                    old_val = parm.eval()
-                    parm.set(p_val)
-                    changes.append(f"Parameter {p_name} changed from {old_val} to {p_val}")
-
+        operations = []
+        changes = []
+        if name and name != old_name:
+            operations.append({"op": "rename", "target": path, "name": name})
+            changes.append(f"Renamed from {old_name} to {name}")
+        if position is not None:
+            if not isinstance(position, (tuple, list)) or len(position) < 2:
+                raise ValueError("position must contain at least two coordinates")
+            operations.append({"op": "set_position", "target": path, "position": position[:2]})
+            changes.append(f"Position set to {position}")
+        if parameters:
+            for p_name, p_val in parameters.items():
+                parm_tuple = node.parmTuple(p_name) if isinstance(p_val, (tuple, list)) else None
+                parm = node.parm(p_name)
+                old_val = (
+                    [component.eval() for component in parm_tuple]
+                    if parm_tuple is not None else parm.eval() if parm else None
+                )
+                changes.append(f"Parameter {p_name} changed from {old_val} to {p_val}")
+            operations.append({"op": "set_parameters", "target": path, "values": parameters})
+        if operations:
+            result = self.apply_graph_patch(node.parent().path(), operations)
+            if result.get("state") != "applied":
+                return result
         return {
             "path": node.path(),
             "changes": changes,
-            "cook": self._cook_diagnostics(node, force=False),
+            "cook": self._cook_diagnostics(node, force=False, cook=False),
         }
 
     def delete_node(self, path):
@@ -1521,42 +1847,43 @@ class HoudiniMCPServer:
             raise ValueError(f"Node not found: {path}")
         if not isinstance(parameters, dict):
             raise ValueError("parameters must be a dictionary")
-
-        missing = [name for name in parameters if node.parm(name) is None]
-        if missing:
-            available = [parm.name() for parm in node.parms()]
-            return failure(
-                "parameters_not_found",
-                f"No parameters were changed because parameters were not found: {', '.join(missing)}",
-                origin="houdini.set_parameters",
-                details={
-                    "path": path,
-                    "missing": missing,
-                    "suggestions": {
-                        name: difflib.get_close_matches(name, available, n=3)
-                        for name in missing
-                    },
-                },
-                suggestion="Call list_parameters for this node and retry with valid parameter names.",
-            )
-
+        if not parameters:
+            return {
+                "path": node.path(),
+                "changed": [],
+                "cook": self._cook_diagnostics(node, force=False, cook=False),
+            }
         changed = []
-        with hou.undos.group("HoudiniLens Set Parameters"):
-            for name, value in parameters.items():
-                parm = node.parm(name)
-                old_value = parm.eval()
-                parm.set(value)
-                changed.append({
-                    "name": name,
-                    "old": self._json_value(old_value),
-                    "requested": self._json_value(value),
-                    "actual": self._safe_metadata(parm, "eval"),
-                })
+        for name, value in parameters.items():
+            parm_tuple = node.parmTuple(name) if isinstance(value, (tuple, list)) else None
+            parm = node.parm(name)
+            old_value = (
+                [component.eval() for component in parm_tuple]
+                if parm_tuple is not None else parm.eval() if parm else None
+            )
+            changed.append({
+                "name": name,
+                "old": self._json_value(old_value),
+                "requested": self._json_value(value),
+            })
+        result = self.apply_graph_patch(node.parent().path(), [{
+            "op": "set_parameters", "target": path, "values": parameters,
+        }])
+        if result.get("state") != "applied":
+            return result
+        for item in changed:
+            parm_tuple = node.parmTuple(item["name"]) if isinstance(parameters[item["name"]], (tuple, list)) else None
+            parm = node.parm(item["name"])
+            actual = (
+                [component.eval() for component in parm_tuple]
+                if parm_tuple is not None else parm.eval()
+            )
+            item["actual"] = self._json_value(actual)
 
         return {
             "path": node.path(),
             "changed": changed,
-            "cook": self._cook_diagnostics(node, force=False),
+            "cook": self._cook_diagnostics(node, force=False, cook=False),
         }
 
     def connect_nodes(self, src_path, dst_path, input_index=0, output_index=0):
@@ -1568,15 +1895,19 @@ class HoudiniMCPServer:
         if not dst:
             raise ValueError(f"Destination node not found: {dst_path}")
 
-        with hou.undos.group("HoudiniLens Connect Nodes"):
-            dst.setInput(input_index, src, output_index)
+        result = self.apply_graph_patch(dst.parent().path(), [{
+            "op": "connect", "source": src_path, "target": dst_path,
+            "input_index": input_index, "output_index": output_index,
+        }])
+        if result.get("state") != "applied":
+            return result
 
         return {
             "from": src.path(),
             "to": dst.path(),
             "input_index": input_index,
             "output_index": output_index,
-            "destination_cook": self._cook_diagnostics(dst, force=False),
+            "destination_cook": self._cook_diagnostics(dst, force=False, cook=False),
         }
 
     def layout_children(self, path=None):
@@ -1688,19 +2019,20 @@ class HoudiniMCPServer:
             raise ValueError(f"Node not found: {path}")
 
         changed = []
-        with hou.undos.group("HoudiniLens Set Flags"):
-            if display is not None and hasattr(node, "setDisplayFlag"):
-                node.setDisplayFlag(bool(display))
-                changed.append("display")
-            if render is not None and hasattr(node, "setRenderFlag"):
-                node.setRenderFlag(bool(render))
-                changed.append("render")
-            if bypass is not None and hasattr(node, "bypass"):
-                node.bypass(bool(bypass))
-                changed.append("bypass")
-            if template is not None and hasattr(node, "setTemplateFlag"):
-                node.setTemplateFlag(bool(template))
-                changed.append("template")
+        flags = {}
+        for flag, value, method in (
+            ("display", display, "setDisplayFlag"), ("render", render, "setRenderFlag"),
+            ("bypass", bypass, "bypass"), ("template", template, "setTemplateFlag"),
+        ):
+            if value is not None and hasattr(node, method):
+                flags[flag] = bool(value)
+                changed.append(flag)
+        if flags:
+            result = self.apply_graph_patch(node.parent().path(), [{
+                "op": "set_flags", "target": path, "flags": flags,
+            }])
+            if result.get("state") != "applied":
+                return result
 
         return {"path": node.path(), "changed": changed, "flags": self._node_flags(node)}
 
@@ -2114,7 +2446,7 @@ class HoudiniMCPServer:
         #         except Exception as cleanup_e:
         #             print(f"Warning: Failed to clean up temporary render file {filepath}: {cleanup_e}")
 
-    def handle_render_single_view(self, orthographic=False, rotation=(0, 90, 0), render_path=None, render_engine="opengl", karma_engine="cpu"):
+    def handle_render_single_view(self, orthographic=False, rotation=(0, 90, 0), render_path=None, render_engine="opengl", karma_engine="cpu", target_paths=None):
         """Handles the 'render_single_view' command."""
         # self._check_render_lib()
 
@@ -2127,19 +2459,21 @@ class HoudiniMCPServer:
             if isinstance(rotation, list): rotation = tuple(rotation)
 
             print(f"Calling HoudiniMCPRender.render_single_view with rotation={rotation}, ortho={orthographic}, engine={render_engine}...")
-            filepath = render_single_view(
+            rendered = render_single_view(
                 orthographic=orthographic,
                 rotation=rotation,
                 render_path=render_path,
                 render_engine=render_engine,
-                karma_engine=karma_engine
+                karma_engine=karma_engine,
+                target_paths=target_paths,
+                return_camera_path=True,
             )
-            print(f"render_single_view returned filepath: {filepath}")
-
-            # Process the result
-            # Determine camera path used (it's always /obj/MCP_CAMERA for this func)
-            camera_path = "/obj/MCP_CAMERA"
-            return self._process_rendered_image(filepath, camera_path)
+            if not rendered:
+                raise ValueError("No renderable geometry was found for the requested targets.")
+            filepath, camera_path = rendered
+            result = self._process_rendered_image(filepath, camera_path)
+            result.update({"camera_temporary": True, "target_paths": target_paths, "frame": hou.frame()})
+            return result
 
         except Exception as e:
             error_message = f"Render Single View Failed: {str(e)}"
@@ -2147,7 +2481,7 @@ class HoudiniMCPServer:
             traceback.print_exc()
             return {"status": "error", "message": error_message, "origin": "handle_render_single_view"}
 
-    def handle_render_quad_view(self, orthographic=True, render_path=None, render_engine="opengl", karma_engine="cpu"):
+    def handle_render_quad_view(self, orthographic=True, render_path=None, render_engine="opengl", karma_engine="cpu", target_paths=None):
         """Handles the 'render_quad_view' command."""
         # self._check_render_lib()
 
@@ -2160,25 +2494,20 @@ class HoudiniMCPServer:
                 orthographic=orthographic,
                 render_path=render_path,
                 render_engine=render_engine,
-                karma_engine=karma_engine
+                karma_engine=karma_engine,
+                target_paths=target_paths,
+                return_camera_path=True,
             )
             print(f"render_quad_view returned filepaths: {filepaths}")
 
             # Process each resulting file
             results = []
-            camera_path = "/obj/MCP_CAMERA" # Same camera is reused and modified
-            for fp in filepaths:
-                # Extract view name from filename if possible (e.g., MCP_OGL_RENDER_front_ortho.jpg -> front)
-                view_name = None
-                try:
-                     filename = os.path.basename(fp)
-                     parts = filename.split('_')
-                     if len(parts) > 2: # Look for the part after engine/render type
-                         view_name = parts[2]
-                except:
-                     pass # Ignore errors extracting view name
-
-                results.append(self._process_rendered_image(fp, camera_path, view_name))
+            if len(filepaths) != 4:
+                raise ValueError("Quad preview did not produce all four requested views.")
+            for view_name, (fp, camera_path) in zip(("front", "left", "top", "perspective"), filepaths):
+                result = self._process_rendered_image(fp, camera_path, view_name)
+                result.update({"camera_temporary": True, "target_paths": target_paths, "frame": hou.frame()})
+                results.append(result)
 
             failures = [
                 result

@@ -28,6 +28,8 @@ import logging
 import base64
 import binascii
 import time
+import threading
+import uuid
 from dataclasses import dataclass
 from typing import Dict, Any, List
 from contextlib import asynccontextmanager
@@ -36,6 +38,8 @@ from mcp.server.fastmcp.utilities.types import Image
 from mcp.types import TextContent
 import asyncio
 from houdinilens_contracts import failure, normalize_response
+from houdinilens_tool_models import GraphOperation
+from houdinilens_transport import JsonStreamDecoder, encode_frame
 
 # --- OPUS Imports and Setup ---
 import requests
@@ -430,20 +434,36 @@ class HoudiniConnection:
     host: str
     port: int
     sock: socket.socket = None
+    _lock: Any = None
+
+    def __post_init__(self):
+        self._lock = threading.RLock()
+
+    MUTATING_COMMANDS = frozenset({
+        "create_node", "modify_node", "delete_node", "set_parameters",
+        "connect_nodes", "layout_children", "layout_graph", "set_flags",
+        "execute_code", "set_material", "import_opus_url",
+        "render_single_view", "render_quad_view", "render_specific_camera",
+        "capture_viewport_screenshot", "start_job", "cancel_job",
+        "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
+    })
 
     def connect(self) -> bool:
         """Connect to the Houdini plugin (which is listening on self.host:self.port)."""
-        if self.sock is not None:
-            return True  # Already connected
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.connect((self.host, self.port))
-            logger.info(f"Connected to Houdini at {self.host}:{self.port}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to connect to Houdini: {str(e)}")
-            self.sock = None
-            return False
+        with self._lock:
+            if self.sock is not None:
+                return True
+            candidate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            candidate.settimeout(TIMEOUT)
+            try:
+                candidate.connect((self.host, self.port))
+                self.sock = candidate
+                logger.info(f"Connected to Houdini at {self.host}:{self.port}")
+                return True
+            except Exception as e:
+                candidate.close()
+                logger.error(f"Failed to connect to Houdini: {str(e)}")
+                return False
 
     def disconnect(self):
         """Close socket if open."""
@@ -454,11 +474,12 @@ class HoudiniConnection:
                 logger.error(f"Error disconnecting from Houdini: {str(e)}")
             self.sock = None
 
-    def send_command(self, cmd_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    def send_command(self, cmd_type: str, params: Dict[str, Any] = None, *, request_id: str = None) -> Dict[str, Any]:
         """
         Send a JSON command to Houdini's server and wait for the JSON response.
         Returns the parsed Python dict (e.g. {"status": "success", "result": {...}})
         """
+        request_id = request_id or str(uuid.uuid4())
         if not self.connect():
             error_msg = f"Could not connect to Houdini on port {self.port}."
             logger.error(error_msg)
@@ -470,76 +491,58 @@ class HoudiniConnection:
                 suggestion="Start HoudiniLens in the interactive Houdini session and retry.",
             )
 
-        command = {"type": cmd_type, "params": params or {}}
-        data_out = json.dumps(command).encode("utf-8")
-
+        command = {"type": cmd_type, "params": params or {}, "request_id": request_id}
         try:
-            # Send the command
-            self.sock.sendall(data_out)
-            logger.info(f"Sent command to Houdini: {command}")
-
-            # Read response. We'll accumulate chunks until we can parse a full JSON.
-            chunks = []
-            deadline = time.monotonic() + 10.0
-            buffer = b""
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise socket.timeout("Timeout waiting for Houdini response")
-                self.sock.settimeout(remaining)
-
-                # Non-blocking read if possible, or use select/poll?
-                # Sticking with blocking recv with timeout for now
-                chunk = self.sock.recv(8192)
-                if not chunk:
-                    # Connection closed gracefully by Houdini?
-                    if buffer: # If we have partial data, it's an error
-                         raise ConnectionAbortedError("Connection closed by Houdini with incomplete data.")
-                    else: # No data received and socket closed -> Houdini might have crashed?
-                         raise ConnectionAbortedError("Connection closed by Houdini before sending data.")
-
-                buffer += chunk
-                # Try to decode the accumulated buffer
+            # A persistent stream has one response per request. Serialize use
+            # of the socket so concurrent MCP calls cannot steal each other's replies.
+            with self._lock:
+                # Another queued caller may have disconnected after our initial
+                # connection check. Reconnect only before sending this request.
+                if not self.connect():
+                    return failure("connection_failed", "Could not connect to Houdini.",
+                                   origin="mcp.bridge.connection", retryable=True)
+                payload = encode_frame(command)
                 try:
-                    decoded_string = buffer.decode("utf-8")
-                    # Attempt to load JSON from the decoded string
-                    parsed = json.loads(decoded_string)
-                    # If successful, we have a complete JSON object
-                    logger.info(f"Received response from Houdini: {_log_safe(parsed)}")
-                    return parsed
-                except json.JSONDecodeError:
-                    # Not a complete JSON object yet, continue receiving
-                    continue
-                except UnicodeDecodeError:
-                    # Data received is not valid UTF-8
-                     logger.error("Received non-UTF-8 data from Houdini")
-                     raise ValueError("Received non-UTF-8 data from Houdini")
-
-            # Should not be reached if loop exits via return or exception
-            # raise Exception("No (or incomplete) data from Houdini; EOF reached without valid JSON.")
-
-        except socket.timeout: # Explicitly catch socket timeout
-            error_msg = "Timeout receiving data from Houdini."
-            logger.error(error_msg)
-            self.disconnect()
-            return failure(
-                "houdini_timeout",
-                error_msg,
-                origin="mcp.bridge.transport",
-                retryable=True,
-                suggestion="Use a queued job for long-running operations, or verify that Houdini is responsive.",
-            )
-        except Exception as e:
-            error_msg = f"Error during Houdini communication for command '{cmd_type}': {str(e)}"
-            logger.error(error_msg)
-            # Invalidate socket so we reconnect next time
+                    self.sock.sendall(payload)
+                    decoder = JsonStreamDecoder()
+                    deadline = time.monotonic() + TIMEOUT
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise socket.timeout("Timeout waiting for Houdini response")
+                        self.sock.settimeout(remaining)
+                        chunk = self.sock.recv(65536)
+                        if not chunk:
+                            raise ConnectionAbortedError("Connection closed before a complete response arrived")
+                        messages = decoder.feed(chunk)
+                        if messages:
+                            parsed = messages[0]
+                            if isinstance(parsed, dict) and parsed.get("request_id") not in (None, request_id):
+                                raise ValueError("Houdini response request ID did not match")
+                            logger.info("Received response from Houdini: %s", _log_safe(parsed))
+                            return parsed
+                except (socket.timeout, ConnectionError, OSError, ValueError, UnicodeError) as exc:
+                    self.disconnect()
+                    message = f"No confirmed response for request {request_id}: {exc}"
+                    logger.error(message)
+                    is_mutation = cmd_type in self.MUTATING_COMMANDS
+                    return failure(
+                        "outcome_unknown" if is_mutation else "transport_failed",
+                        message,
+                        origin="mcp.bridge.transport",
+                        retryable=not is_mutation,
+                        details={"request_id": request_id, "outcome_unknown": is_mutation},
+                        suggestion=("Call get_operation_status with this request ID before deciding whether to repeat the mutation."
+                                    if is_mutation else "Verify Houdini is responsive, then retry the read operation."),
+                    )
+        except Exception as exc:
             self.disconnect()
             return failure(
                 "transport_failed",
-                error_msg,
+                f"Could not send request {request_id} to Houdini: {exc}",
                 origin="mcp.bridge.transport",
-                retryable=True,
-                suggestion="Verify the HoudiniLens server is running, then retry the operation.",
+                retryable=False,
+                details={"request_id": request_id, "outcome_unknown": True},
             )
 
 
@@ -586,9 +589,14 @@ def get_job_status_connection() -> HoudiniConnection:
 mcp = FastMCP(
     "HoudiniLens",
     instructions=(
-        "Use discovery tools before creating or editing unfamiliar Houdini nodes. "
-        "Prefer typed mutation tools over execute_houdini_code. Validate cooked geometry "
-        "after meaningful edits and use native image captures for visual review."
+        "Read get_session_capabilities and focused context before editing. "
+        "Discover installed node types and parameter names instead of guessing. "
+        "For coherent builds, use get_graph_revision then apply_graph_patch with that revision "
+        "and a unique idempotency key. Inspect failure state and reconcile unknown outcomes "
+        "before retrying. Routine edits do not explicitly cook; queue validate_node through "
+        "start_houdini_job after meaningful edits. Inconclusive validation is not a full pass. "
+        "Viewport capture queues by default; retrieve native images with get_job_result. "
+        "Prefer these typed tools over execute_houdini_code."
     ),
 )
 
@@ -702,9 +710,89 @@ def _image_tool_result(envelope: dict):
 # Original Houdini Tools (Get/Create Node, Execute Code)
 # -------------------------------------------------------------------
 @mcp.tool()
-def get_scene_info(ctx: Context) -> dict:
-    """Return basic HIP metadata and a compact top-level scene inventory."""
-    return _send_houdini("get_scene_info")
+def get_scene_info(ctx: Context, include_node_count: bool = False) -> dict:
+    """Return compact HIP metadata. Whole-scene counting is opt-in and can be expensive."""
+    return _send_houdini("get_scene_info", {"include_node_count": include_node_count})
+
+
+@mcp.tool()
+def get_session_capabilities(ctx: Context) -> dict:
+    """Discover this Houdini build, bridge version, available operators, and supported workflows."""
+    return _send_houdini("get_session_capabilities")
+
+
+@mcp.tool()
+def get_graph_revision(ctx: Context, path: str) -> dict:
+    """Fingerprint one network's direct children before a patch. No full-HIP traversal or cook."""
+    return _send_houdini("get_graph_revision", {"path": path})
+
+
+@mcp.tool()
+def apply_graph_patch(
+    ctx: Context,
+    scope_path: str,
+    operations: List[GraphOperation],
+    expected_revision: str,
+    idempotency_key: str,
+    dry_run: bool = False,
+) -> dict:
+    """Apply a scoped, recoverable SOP/OBJ graph change without intermediate explicit cooks.
+
+    Read get_graph_revision first; use its token as expected_revision. Reuse the
+    same unique idempotency_key only for the identical request after a lost reply.
+    Paths must be direct children of scope_path; new nodes use @alias references.
+    No arbitrary Python, external writes, deletion, or HDA definition updates.
+    Recovery covers supported graph edits, not external callback side effects.
+    After success queue validate_node and a viewport capture through start_houdini_job.
+    """
+    return _send_houdini("apply_graph_patch", {
+        "scope_path": scope_path,
+        "operations": [operation.model_dump() for operation in operations],
+        "expected_revision": expected_revision,
+        "idempotency_key": idempotency_key,
+        "dry_run": dry_run,
+    })
+
+
+@mcp.tool()
+def get_patch_status(ctx: Context, operation_id: str) -> dict:
+    """Reconcile a graph patch by its operation ID; never retry a different patch blindly."""
+    return _send_houdini("get_patch_status", {"operation_id": operation_id})
+
+
+@mcp.tool()
+def get_operation_status(ctx: Context, request_id: str) -> dict:
+    """Read the session's recorded request outcome after a transport timeout or lost reply."""
+    return _send_houdini("get_operation_status", {"request_id": request_id}, status_channel=True)
+
+
+@mcp.tool()
+def inspect_hda(ctx: Context, path: str) -> dict:
+    """Inspect an HDA instance's definition, parameter interface, library, and file references."""
+    return _send_houdini("inspect_hda", {"path": path})
+
+
+@mcp.tool()
+def create_hda_from_subnet(
+    ctx: Context,
+    path: str,
+    library_path: str,
+    type_name: str,
+    label: str = None,
+    min_inputs: int = 0,
+    max_inputs: int = 1,
+) -> dict:
+    """Package a temporary copy of a subnet as a new HDA library and install it.
+
+    Requires an explicit absolute new .hda/.otl path and namespaced/versioned
+    type_name (e.g. studio::masonry::1.0). Refuses overwrites and existing type
+    collisions. Preserves the original subnet. This writes a new external file;
+    it does not promote parameters or update existing asset definitions.
+    """
+    return _send_houdini("create_hda_from_subnet", {
+        "path": path, "library_path": library_path, "type_name": type_name,
+        "label": label, "min_inputs": min_inputs, "max_inputs": max_inputs,
+    })
 
 @mcp.tool()
 def get_current_context(ctx: Context) -> dict:
@@ -904,9 +992,10 @@ def execute_houdini_code(ctx: Context, code: str) -> dict:
 def render_single_view(ctx: Context,
                        orthographic: bool = False,
                        rotation: List[float] = None,
-                       render_path: str = "C:/temp/",
+                       render_path: str = None,
                        render_engine: str = "opengl",
-                       karma_engine: str = "cpu") -> dict:
+                       karma_engine: str = "cpu",
+                       target_paths: List[str] = None) -> dict:
     """Queue a single-view render and return a job ID without blocking MCP."""
     return _send_houdini("start_job", {
         "operation": "render_single_view",
@@ -916,14 +1005,16 @@ def render_single_view(ctx: Context,
             "render_path": render_path,
             "render_engine": render_engine,
             "karma_engine": karma_engine,
+            "target_paths": target_paths,
         },
     })
 
 @mcp.tool()
 def render_quad_views(ctx: Context,
-                      render_path: str = "C:/temp/",
+                      render_path: str = None,
                       render_engine: str = "opengl",
-                      karma_engine: str = "cpu") -> dict:
+                      karma_engine: str = "cpu",
+                      target_paths: List[str] = None) -> dict:
     """Queue four canonical renders and return a job ID without blocking MCP."""
     return _send_houdini("start_job", {
         "operation": "render_quad_view",
@@ -931,13 +1022,14 @@ def render_quad_views(ctx: Context,
             "render_path": render_path,
             "render_engine": render_engine,
             "karma_engine": karma_engine,
+            "target_paths": target_paths,
         },
     })
 
 @mcp.tool()
 def render_specific_camera(ctx: Context,
                            camera_path: str,
-                           render_path: str = "C:/temp/",
+                           render_path: str = None,
                            render_engine: str = "opengl",
                            karma_engine: str = "cpu") -> dict:
     """Queue a camera render and return a job ID without blocking MCP."""
@@ -957,18 +1049,25 @@ def capture_viewport_screenshot(
     width: int = 960,
     height: int = 540,
     beauty_pass: bool = False,
+    queued: bool = True,
 ) -> Any:
-    """Capture the artist's active Houdini viewport as a compact PNG checkpoint.
+    """Queue a viewport PNG checkpoint; retrieve native image content with get_job_result.
 
     By default this keeps selection and viewport overlays, which is useful for
     reviewing groups, masks, and visual regressions after an edit. Set
-    ``beauty_pass`` to true for an overlay-free geometry image.
+    beauty_pass for an overlay-free image. queued=False uses synchronous capture
+    and may time out on a cold or costly scene.
     """
-    envelope = _send_houdini("capture_viewport_screenshot", {
+    parameters = {
         "width": width,
         "height": height,
         "beauty_pass": beauty_pass,
-    })
+    }
+    if queued:
+        return _send_houdini("start_job", {
+            "operation": "capture_viewport_screenshot", "parameters": parameters,
+        })
+    envelope = _send_houdini("capture_viewport_screenshot", parameters)
     return _image_tool_result(envelope)
 
 
@@ -1116,11 +1215,13 @@ def get_cook_diagnostics(
     ctx: Context,
     path: str,
     force: bool = False,
+    cook: bool = False,
 ) -> dict:
-    """Cook a node and return errors, warnings, and cook-state metadata."""
+    """Read cached diagnostics by default. For costly cooking queue this operation with cook=True."""
     return _send_houdini("get_cook_diagnostics", {
         "path": path,
         "force": force,
+        "cook": cook,
     })
 
 

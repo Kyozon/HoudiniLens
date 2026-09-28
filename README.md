@@ -18,8 +18,10 @@ MCP client <-- stdio --> houdini_mcp_server.py
 
 | Area | MCP tools |
 | --- | --- |
-| Live inspection | `get_scene_info`, `get_current_context`, `get_selection`, `get_node`, `get_network` |
+| Live inspection | `get_session_capabilities`, `get_scene_info`, `get_current_context`, `get_selection`, `get_node`, `get_network` |
+| Graph changes | `get_graph_revision`, `apply_graph_patch`, `get_patch_status`, `get_operation_status` |
 | Discovery | `list_node_types`, `get_node_type_schema`, `list_parameters`, `list_hdas` |
+| HDA development | `inspect_hda`, `create_hda_from_subnet` |
 | Editing | `create_node`, `modify_node`, `delete_node`, `set_parameters`, `connect_nodes`, `layout_children`, `layout_graph`, `set_flags`, `set_material` |
 | Validation | `get_cook_diagnostics`, `get_geometry_summary`, `validate_node` |
 | Visual review | `capture_viewport_screenshot`, `render_single_view`, `render_quad_views`, `render_specific_camera` |
@@ -31,7 +33,7 @@ Routine edits are grouped in Houdini's undo stack. Results use structured succes
 
 ## Requirements
 
-- An interactive Houdini session using Python 3. Houdini 18.5 users must launch its Python 3 build.
+- An interactive Houdini session using Python 3. Houdini 22.0.429 on macOS is the tested build for v1.1; other versions need their own integration checks.
 - Python 3.12 or newer for the external MCP bridge.
 - [`uv`](https://docs.astral.sh/uv/) for the commands below, or an equivalent Python environment.
 - An MCP client that supports stdio servers.
@@ -49,10 +51,11 @@ uv sync --frozen
 In Houdini, create a shelf tool with the following script. Replace the path with your clone's path:
 
 ```python
-exec(open(r"C:\path\to\HoudiniLens\start_houdinilens_in_houdini.py").read())
+import runpy
+runpy.run_path(r"C:\path\to\HoudiniLens\start_houdinilens_in_houdini.py")
 ```
 
-This reloads the package, stops an older instance if necessary, and starts the local command and status listeners. To stop it manually:
+This loads a replacement before stopping the old bridge and restores the old instance if startup fails. Finish or cancel pending jobs before reloading. Reconnect the MCP client after upgrading to refresh its tool schemas. To stop it manually:
 
 ```python
 import HoudiniLens
@@ -86,22 +89,22 @@ The default command port is `9877`; job status uses the next port, `9878`. Set `
 
 ## Recommended agent workflow
 
-1. Read `get_current_context`, `get_selection`, or the relevant `get_network` page.
+1. Read `get_session_capabilities`, then `get_current_context`, `get_selection`, or the relevant `get_network` page.
 2. Use the discovery tools before creating unfamiliar nodes or setting unfamiliar parameters.
-3. Prefer typed edit tools so changes are validated and undoable.
-4. Check `get_cook_diagnostics` or `validate_node` after meaningful edits.
-5. Use `capture_viewport_screenshot` for a compact visual checkpoint. Its default keeps viewport overlays; set `beauty_pass=true` for a clean image.
-6. Poll long render/import jobs through `get_job_status`, then retrieve them with `get_job_result`.
+3. For a coherent build, read `get_graph_revision(path)` and submit `apply_graph_patch` with that revision, a unique idempotency key, and up to 200 operations on direct children. Legacy create/modify/parameter/connect/flag tools use the same recovery kernel.
+4. Edits return cached diagnostics and avoid intermediate explicit cooks. Queue `validate_node`, `get_geometry_summary`, or `get_cook_diagnostics` (`cook=true`) through `start_houdini_job` for costly checks. Numeric scans report pass/fail/inconclusive with coverage; `passed=null` is not proof of clean geometry.
+5. `capture_viewport_screenshot` queues by default. Poll and retrieve the native image through `get_job_result`. Set `queued=false` only for deliberate synchronous capture. Overlay capture remains the default; use `beauty_pass=true` for clean images.
+6. Reconcile a lost mutation response with `get_operation_status(request_id)`. Reuse a graph idempotency key only for an identical request. A new edit or revised precondition needs a new key.
+
+See [the v1.1 workflow and limits](docs/USAGE_v1.1.md) for a graph patch example and HDA export instructions.
 
 The status service stays responsive while a long operation occupies Houdini's main thread. Queued jobs can be cancelled; a job already running in Houdini cannot be interrupted safely.
 
 ## Rendering notes
 
-Single- and quad-view renders frame the displayed geometry with a generated 512 x 512 camera and support OpenGL, Karma CPU/XPU, and Mantra where those render nodes are available in the installed Houdini version. The render helpers recreate these reserved node names, so do not use them for production nodes:
+Single- and quad-view renders use uniquely named temporary 512 x 512 camera/ROP resources and remove them on completion or failure. Existing `MCP_CAMERA`, `MCP_CAM_CENTER`, and render nodes are preserved. Optional `target_paths` scope previews to objects (or their displayed SOPs). Quad previews include three orthographic views and a perspective view.
 
-- `/obj/MCP_CAM_CENTER`
-- `/obj/MCP_CAMERA`
-- `/out/MCP_OGL_RENDER`, `/out/MCP_CPU_KARMA`, `/out/MCP_GPU_KARMA`, or `/out/MCP_MANTRA`
+The legacy `opengl` engine option now selects the Flipbook ROP where available, with an older-operator fallback. Karma CPU/XPU and Mantra paths remain available where their operators exist; operator presence alone does not certify renderer/platform support.
 
 Viewport capture is non-destructive and removes its temporary PNG after encoding it into the MCP response.
 
@@ -125,7 +128,7 @@ The pure-Python contract, bridge, queue, and validation behavior can be tested w
 uv run --with pytest python -m pytest -q
 ```
 
-The remaining rendering and `hou` integration paths require an interactive Houdini session.
+Run `tests/houdini_smoke.py`, `tests/houdini_hda_smoke.py`, `tests/houdini_reload_smoke.py`, and `tests/houdini_render_smoke.py` with the installed `hython` for real-Houdini tests in separate empty processes. They do not load the artist's HIP. Viewport capture still requires an interactive session; headless rendering also requires a supported graphics device. On macOS Houdini 22.0.429, the render smoke currently detects clipped Flipbook output, reproduced with native Houdini nodes. Use live viewport capture for verified visual review; targeted camera previews remain unverified on this build.
 
 ## Security
 

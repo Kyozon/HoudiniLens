@@ -54,7 +54,10 @@ def normalize_response(response: Any, *, origin: str) -> Dict[str, Any]:
             normalized.setdefault("message", "Houdini reported an error.")
             normalized.setdefault("origin", origin)
             normalized.setdefault("retryable", False)
-            return {"status": "error", "error": normalized}
+            return {"status": "error", "error": normalized, **{
+                key: value for key, value in response.items()
+                if key not in {"status", "error"}
+            }}
 
         return failure(
             response.get("code", "houdini_error"),
