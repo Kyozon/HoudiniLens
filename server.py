@@ -8,6 +8,7 @@ import tempfile
 import traceback
 import os
 import shutil
+import subprocess
 import sys
 import difflib
 import hashlib
@@ -54,10 +55,12 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
     MAX_OPERATION_IDS = 10000
     MUTATING_COMMANDS = frozenset({
         "create_node", "modify_node", "delete_node", "set_parameters",
-        "connect_nodes", "layout_children", "layout_graph", "set_flags",
+        "set_material_parameters", "connect_nodes", "connect_vop_named",
+        "layout_children", "layout_graph", "set_flags",
         "execute_code", "set_material", "import_opus_url",
         "render_single_view", "render_quad_view", "render_specific_camera",
-        "capture_viewport_screenshot", "start_job", "cancel_job",
+        "render_solaris_preview", "capture_viewport_screenshot",
+        "start_job", "cancel_job",
         "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
     })
 
@@ -427,7 +430,9 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "delete_node": self.delete_node,
             "get_node_info": self.get_node_info,
             "set_parameters": self.set_parameters,
+            "set_material_parameters": self.set_material_parameters,
             "connect_nodes": self.connect_nodes,
+            "connect_vop_named": self.connect_vop_named,
             "layout_children": self.layout_children,
             "layout_graph": self.layout_graph,
             "set_flags": self.set_flags,
@@ -439,6 +444,8 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "render_single_view": self.handle_render_single_view,
             "render_quad_view": self.handle_render_quad_view,
             "render_specific_camera": self.handle_render_specific_camera,
+            "inspect_solaris_stage": self.inspect_solaris_stage,
+            "render_solaris_preview": self.handle_render_solaris_preview,
             "capture_viewport_screenshot": self.capture_viewport_screenshot,
             "start_job": self.start_job,
             "get_job_status": self.get_job_status,
@@ -533,6 +540,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "render_single_view": self.handle_render_single_view,
             "render_quad_view": self.handle_render_quad_view,
             "render_specific_camera": self.handle_render_specific_camera,
+            "render_solaris_preview": self.handle_render_solaris_preview,
             "capture_viewport_screenshot": self.capture_viewport_screenshot,
             "import_opus_url": self.handle_import_opus_url,
             "get_cook_diagnostics": self.get_cook_diagnostics,
@@ -1910,6 +1918,157 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "destination_cook": self._cook_diagnostics(dst, force=False, cook=False),
         }
 
+    def _find_parm_or_tuple(self, node, name):
+        parm = node.parm(name)
+        if parm is not None:
+            return ("parm", parm)
+        if hasattr(node, "parmTuple"):
+            ptuple = node.parmTuple(name)
+            if ptuple is not None:
+                return ("tuple", ptuple)
+        return (None, None)
+
+    def _available_parm_names(self, node):
+        names = [parm.name() for parm in node.parms()]
+        if hasattr(node, "parmTuples"):
+            for pt in node.parmTuples():
+                if pt.name() not in names:
+                    names.append(pt.name())
+        return names
+
+    def _set_parm_or_tuple(self, node, name, value):
+        kind, target = self._find_parm_or_tuple(node, name)
+        if target is None:
+            raise KeyError(name)
+        old_value = target.eval()
+        if kind == "tuple":
+            if not isinstance(value, (list, tuple)):
+                raise ValueError(
+                    f"Parameter tuple '{name}' expects a list/tuple of {len(target)} values."
+                )
+            target.set(tuple(value))
+            actual = self._json_value(target.eval())
+        else:
+            target.set(value)
+            actual = self._safe_metadata(target, "eval")
+        return {
+            "name": name,
+            "old": self._json_value(old_value),
+            "requested": self._json_value(value),
+            "actual": actual,
+        }
+
+    def _find_enclosing_lop(self, node):
+        """Walk ancestors to find the nearest enclosing Solaris LOP (e.g., materiallibrary)."""
+        cur = node
+        while cur is not None:
+            cat = self._safe_call(self._safe_call(cur, "type"), "category")
+            if cat is not None and self._safe_call(cat, "name") == "Lop":
+                return cur
+            cur = self._safe_call(cur, "parent")
+        return None
+
+    def set_material_parameters(self, material_path, edits, recook_lop=None, force_cook=True):
+        """Atomically batch-edit multiple child VOP/MaterialX parameters in one undo group
+        and optionally force-cook only the owning Solaris LOP (safe in Manual update mode).
+        """
+        mat = hou.node(material_path)
+        if not mat:
+            raise ValueError(f"Material node not found: {material_path}")
+        if not isinstance(edits, dict) or not edits:
+            raise ValueError("edits must be a non-empty dict mapping child node name (or '.') to parameter dicts")
+
+        resolved_targets = []
+        missing_nodes = []
+        missing_parms = {}
+
+        for rel_name, parm_map in edits.items():
+            if not isinstance(parm_map, dict):
+                raise ValueError(f"Edits for '{rel_name}' must be a dictionary of parameter values")
+            target = mat if rel_name in ("", ".") else (hou.node(rel_name) if rel_name.startswith("/") else mat.node(rel_name))
+            if target is None:
+                missing_nodes.append(rel_name)
+                continue
+            bad = [p for p in parm_map if self._find_parm_or_tuple(target, p)[1] is None]
+            if bad:
+                avail = self._available_parm_names(target)
+                missing_parms[target.path()] = {
+                    "missing": bad,
+                    "suggestions": {p: difflib.get_close_matches(p, avail, n=3) for p in bad},
+                }
+            resolved_targets.append((target, parm_map))
+
+        if missing_nodes or missing_parms:
+            children = [c.name() for c in mat.children()] if hasattr(mat, "children") else []
+            return failure(
+                "material_edit_validation_failed",
+                "No material parameters were changed because some target nodes or parameters were not found.",
+                origin="houdini.set_material_parameters",
+                details={
+                    "material_path": mat.path(),
+                    "missing_nodes": missing_nodes,
+                    "available_children": children[:60],
+                    "missing_parameters": missing_parms,
+                },
+                suggestion="Inspect the material subnet with get_network and list_parameters, then retry.",
+            )
+
+        changes = []
+        with hou.undos.group("HoudiniLens Set Material Parameters"):
+            for target, parm_map in resolved_targets:
+                node_changes = [self._set_parm_or_tuple(target, p, v) for p, v in parm_map.items()]
+                changes.append({"path": target.path(), "changed": node_changes})
+
+        recooked_path = None
+        if force_cook:
+            lop_node = hou.node(recook_lop) if recook_lop else self._find_enclosing_lop(mat)
+            if recook_lop and lop_node is None:
+                raise ValueError(f"recook_lop not found: {recook_lop}")
+            if lop_node is not None:
+                mode = self._safe_call(hou, "updateModeSetting")
+                try:
+                    lop_node.cook(force=True)
+                    recooked_path = lop_node.path()
+                finally:
+                    if mode is not None and self._safe_call(hou, "updateModeSetting") != mode:
+                        hou.setUpdateMode(mode)
+
+        return {
+            "material_path": mat.path(),
+            "nodes_updated": len(changes),
+            "changes": changes,
+            "recooked_lop": recooked_path,
+        }
+
+    def connect_vop_named(self, src_path, dst_path, input_name, output_name=None, output_index=0):
+        """Connect VOP/MaterialX nodes using explicit named input/output ports."""
+        src = hou.node(src_path)
+        dst = hou.node(dst_path)
+        if not src:
+            raise ValueError(f"Source node not found: {src_path}")
+        if not dst:
+            raise ValueError(f"Destination node not found: {dst_path}")
+        if not input_name:
+            raise ValueError("input_name must be a non-empty port name")
+
+        if not hasattr(dst, "setNamedInput"):
+            raise ValueError(f"Destination node does not support named inputs: {dst.path()}")
+
+        with hou.undos.group("HoudiniLens Connect VOP Named"):
+            if output_name is not None:
+                dst.setNamedInput(input_name, src, output_name)
+            else:
+                dst.setNamedInput(input_name, src, int(output_index))
+
+        return {
+            "from": src.path(),
+            "to": dst.path(),
+            "input_name": input_name,
+            "output_name": output_name,
+            "output_index": int(output_index),
+            "destination_cook": self._cook_diagnostics(dst, force=False, cook=False),
+        }
+
     def layout_children(self, path=None):
         """Auto-layouts a network's direct children."""
         network_path = path or self._current_network_path()
@@ -2562,6 +2721,307 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             print(error_message)
             traceback.print_exc()
             return {"status": "error", "message": error_message, "origin": "handle_render_specific_camera"}
+
+    def _resolve_solaris_stage_node(self, lop_path):
+        node = hou.node(lop_path)
+        if not node:
+            raise ValueError(f"Solaris LOP node not found: {lop_path}")
+        node_type = self._safe_call(self._safe_call(node, "type"), "name")
+        if node_type in {"usdrender_rop", "usd_rop"}:
+            inputs = list(node.inputs())
+            if inputs and inputs[0] is not None:
+                return inputs[0], node
+        if callable(getattr(node, "stage", None)):
+            return node, None
+        display = self._safe_call(node, "displayNode")
+        if display is not None and callable(getattr(display, "stage", None)):
+            return display, None
+        raise ValueError(f"Node does not expose a Solaris USD stage: {lop_path}")
+
+    def _collect_solaris_summary(self, stage, prim_prefix="/", prim_types=None):
+        prefix = prim_prefix or "/"
+        type_filter = set(prim_types) if prim_types else None
+        prims = []
+        cameras = []
+        lights = []
+        materials = []
+        render_settings = []
+        render_vars = []
+
+        for prim in stage.Traverse():
+            p_path = str(prim.GetPath())
+            p_type = prim.GetTypeName()
+            if p_type == "Camera":
+                cameras.append(p_path)
+            elif "Light" in p_type:
+                lights.append({"path": p_path, "type": p_type})
+            elif p_type == "Material":
+                materials.append(p_path)
+            elif p_type == "RenderSettings":
+                render_settings.append(p_path)
+            elif p_type == "RenderVar":
+                src_attr = prim.GetAttribute("sourceName")
+                src_name = str(src_attr.Get()) if src_attr and src_attr.IsValid() else None
+                render_vars.append({
+                    "path": p_path,
+                    "name": prim.GetName(),
+                    "source_name": src_name,
+                })
+
+            if prefix != "/" and not (p_path == prefix or p_path.startswith(prefix.rstrip("/") + "/")):
+                continue
+            if type_filter is not None and p_type not in type_filter:
+                continue
+            entry = {"path": p_path, "type": p_type}
+            rel = prim.GetRelationship("material:binding")
+            if rel and rel.IsValid():
+                targets = [str(t) for t in rel.GetTargets()]
+                if targets:
+                    entry["material_binding"] = targets[0]
+            prims.append(entry)
+
+        return {
+            "prims": prims,
+            "cameras": cameras,
+            "lights": lights,
+            "materials": materials,
+            "render_settings": render_settings,
+            "render_vars": render_vars,
+        }
+
+    def inspect_solaris_stage(
+        self,
+        lop_path,
+        prim_prefix="/",
+        prim_types=None,
+        force_cook=False,
+        offset=0,
+        limit=100,
+    ):
+        """Read-only inspection of a Solaris LOP USD stage (prims, cameras, lights, materials, RenderVars)."""
+        stage_node, _ = self._resolve_solaris_stage_node(lop_path)
+        if force_cook:
+            mode = self._safe_call(hou, "updateModeSetting")
+            try:
+                stage_node.cook(force=True)
+            finally:
+                if mode is not None and self._safe_call(hou, "updateModeSetting") != mode:
+                    hou.setUpdateMode(mode)
+        stage = stage_node.stage()
+        if stage is None:
+            raise RuntimeError(f"Solaris stage is empty or failed to cook on {stage_node.path()}")
+
+        summary = self._collect_solaris_summary(stage, prim_prefix=prim_prefix, prim_types=prim_types)
+        page = paginate(summary["prims"], offset=offset, limit=limit)
+        return {
+            "lop_path": stage_node.path(),
+            "prim_prefix": prim_prefix,
+            "cameras": summary["cameras"],
+            "lights": summary["lights"],
+            "materials": summary["materials"],
+            "render_settings": summary["render_settings"],
+            "render_vars": summary["render_vars"],
+            "prim_page": page,
+        }
+
+    def _find_houdini_bin(self, exe_name):
+        candidates = []
+        hfs = os.environ.get("HFS") or self._safe_call(hou, "expandString", "$HFS")
+        if hfs:
+            candidates.append(os.path.join(hfs, "bin", exe_name))
+            candidates.append(os.path.join(hfs, "bin", exe_name + ".exe"))
+        found = shutil.which(exe_name)
+        if found:
+            candidates.append(found)
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+        raise FileNotFoundError(f"Could not locate Houdini tool '{exe_name}' under $HFS/bin or PATH.")
+
+    def _extract_exr_aov_to_png(self, exr_path, render_var, png_path):
+        """Extract a named RenderVar / AOV channel from a Karma EXR into an 8-bit sRGB PNG via hoiiotool."""
+        oiiotool = self._find_houdini_bin("hoiiotool")
+        probe = subprocess.run(
+            [oiiotool, "-a", "--info", "-v", exr_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        info_txt = (probe.stdout or "") + "\n" + (probe.stderr or "")
+        channels = []
+        subimages = []
+        for line in info_txt.splitlines():
+            if "channel list:" in line.lower():
+                raw = line.split(":", 1)[1]
+                chs = [ch.strip() for ch in raw.split(",") if ch.strip()]
+                subimages.append((len(subimages), chs))
+                channels.extend(chs)
+
+        rv_lower = render_var.lower()
+        target_sub = None
+        ch_expr = None
+        for sub_idx, chs in subimages:
+            exact_rgb = [c for c in chs if c.lower() in {f"{rv_lower}.r", f"{rv_lower}.g", f"{rv_lower}.b"}]
+            if len(exact_rgb) == 3:
+                order = {f"{rv_lower}.r": 0, f"{rv_lower}.g": 1, f"{rv_lower}.b": 2}
+                exact_rgb.sort(key=lambda c: order[c.lower()])
+                target_sub = sub_idx
+                ch_expr = ",".join(exact_rgb)
+                break
+            prefix_matches = [c for c in chs if c.lower() == rv_lower or c.lower().startswith(rv_lower + ".")]
+            if prefix_matches:
+                target_sub = sub_idx
+                ch_expr = (
+                    f"{prefix_matches[0]},{prefix_matches[0]},{prefix_matches[0]}"
+                    if len(prefix_matches) == 1
+                    else ",".join(prefix_matches[:3])
+                )
+                break
+
+        if ch_expr is None:
+            raise ValueError(
+                f"RenderVar '{render_var}' not found in rendered EXR channels: {channels}"
+            )
+
+        cmd = [oiiotool, exr_path]
+        if target_sub is not None and len(subimages) > 1:
+            cmd += ["--subimage", str(target_sub)]
+        cmd += ["--ch", ch_expr]
+        if rv_lower not in {"n", "p", "pz", "depth", "normal"}:
+            cmd += ["--powc", "0.4545,0.4545,0.4545"]
+        cmd += ["-d", "uint8", "-o", png_path]
+        run_kw = {"capture_output": True, "text": True, "timeout": 60}
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        res = subprocess.run(cmd, **run_kw)
+        if res.returncode != 0 or not os.path.isfile(png_path):
+            raise RuntimeError(
+                f"hoiiotool AOV extraction failed (rc={res.returncode}, exists={os.path.isfile(png_path)}) "
+                f"for '{render_var}': {(res.stderr or res.stdout)[-400:]}"
+            )
+        return channels
+
+    def handle_render_solaris_preview(
+        self,
+        lop_path,
+        camera_path=None,
+        width=768,
+        height=None,
+        samples=20,
+        engine="cpu",
+        render_var=None,
+        recook_lops=None,
+        output_path=None,
+        keep_file=False,
+        timeout_s=180.0,
+    ):
+        """Synchronously render a Solaris/Karma preview of an isolated LOP branch,
+        safely preserving Manual update mode, and return the PNG directly as base64.
+        """
+        t0 = time.perf_counter()
+        if int(width) < 16:
+            raise ValueError("width must be at least 16 pixels")
+        res_w = int(width)
+        res_h = int(height) if height is not None else max(16, int(round(res_w * 9.0 / 16.0)))
+        eng = (engine or "cpu").strip().lower()
+        renderer_delegate = "BRAY_HdKarmaXPU" if eng in {"xpu", "gpu"} else "BRAY_HdKarma"
+
+        stage_node, _ = self._resolve_solaris_stage_node(lop_path)
+        mode = self._safe_call(hou, "updateModeSetting")
+        try:
+            for extra_path in (recook_lops or []):
+                extra = hou.node(extra_path)
+                if not extra:
+                    raise ValueError(f"recook_lops entry not found: {extra_path}")
+                extra.cook(force=True)
+            stage_node.cook(force=True)
+            stage = stage_node.stage()
+            if stage is None:
+                raise RuntimeError(f"Solaris stage unavailable on {stage_node.path()}")
+
+            summary = self._collect_solaris_summary(stage)
+            cam_prim = camera_path
+            if not cam_prim:
+                if summary["cameras"]:
+                    cam_prim = summary["cameras"][0]
+                else:
+                    raise ValueError(
+                        f"No camera prim found in Solaris stage {stage_node.path()}. Pass camera_path explicitly."
+                    )
+
+            tmp_dir = tempfile.mkdtemp(prefix="houdinilens_solaris_")
+            tmp_usd = os.path.join(tmp_dir, "preview.usdc")
+            stage.Export(tmp_usd)
+        finally:
+            if mode is not None and self._safe_call(hou, "updateModeSetting") != mode:
+                hou.setUpdateMode(mode)
+
+        want_aov = bool(render_var and render_var.strip().lower() not in {"beauty", "c", "rgba"})
+        final_png = output_path or os.path.join(tmp_dir, "preview.png")
+        os.makedirs(os.path.dirname(os.path.abspath(final_png)), exist_ok=True)
+        husk_out = os.path.join(tmp_dir, "preview.exr") if want_aov else final_png
+
+        try:
+            husk = self._find_houdini_bin("husk")
+            cmd = [
+                husk,
+                "--renderer", renderer_delegate,
+                "--pixel-samples", str(int(samples)),
+                "--disable-motionblur",
+                "--res", str(res_w), str(res_h),
+                "--frame", str(int(round(hou.frame()))),
+                "--frame-count", "1",
+                "--camera", cam_prim,
+                "--output", husk_out.replace("\\", "/"),
+            ]
+            if summary["render_settings"]:
+                cmd += ["--settings", summary["render_settings"][0]]
+            cmd.append(tmp_usd.replace("\\", "/"))
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_s),
+            )
+            if proc.returncode != 0 or not os.path.isfile(husk_out):
+                return failure(
+                    "solaris_render_failed",
+                    f"Karma husk exited with code {proc.returncode}.",
+                    origin="houdini.render_solaris_preview",
+                    details={
+                        "lop_path": stage_node.path(),
+                        "camera": cam_prim,
+                        "renderer": renderer_delegate,
+                        "stderr_tail": (proc.stderr or "")[-800:],
+                        "stdout_tail": (proc.stdout or "")[-400:],
+                    },
+                    suggestion="Check camera_path, material bindings, and Solaris stage warnings with inspect_solaris_stage.",
+                )
+
+            exr_channels = None
+            if want_aov:
+                exr_channels = self._extract_exr_aov_to_png(husk_out, render_var.strip(), final_png)
+
+            cleanup_png = (output_path is None) and (not keep_file)
+            result = self._process_rendered_image(final_png, camera_path=None, cleanup=cleanup_png)
+            if result.get("status") == "error":
+                return result
+            result.update({
+                "lop_path": stage_node.path(),
+                "camera": cam_prim,
+                "engine": eng,
+                "renderer": renderer_delegate,
+                "samples": int(samples),
+                "resolution": [res_w, res_h],
+                "render_var": render_var or "Beauty",
+                "available_render_vars": [rv["name"] for rv in summary["render_vars"]],
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+            })
+            if exr_channels is not None:
+                result["exr_channels"] = exr_channels
+            return result
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def capture_viewport_screenshot(
         self,

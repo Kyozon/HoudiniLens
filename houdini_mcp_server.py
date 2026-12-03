@@ -474,12 +474,20 @@ class HoudiniConnection:
                 logger.error(f"Error disconnecting from Houdini: {str(e)}")
             self.sock = None
 
-    def send_command(self, cmd_type: str, params: Dict[str, Any] = None, *, request_id: str = None) -> Dict[str, Any]:
+    def send_command(
+        self,
+        cmd_type: str,
+        params: Dict[str, Any] = None,
+        *,
+        request_id: str = None,
+        timeout: float = None,
+    ) -> Dict[str, Any]:
         """
         Send a JSON command to Houdini's server and wait for the JSON response.
         Returns the parsed Python dict (e.g. {"status": "success", "result": {...}})
         """
         request_id = request_id or str(uuid.uuid4())
+        effective_timeout = float(timeout) if timeout is not None else float(TIMEOUT)
         if not self.connect():
             error_msg = f"Could not connect to Houdini on port {self.port}."
             logger.error(error_msg)
@@ -505,7 +513,7 @@ class HoudiniConnection:
                 try:
                     self.sock.sendall(payload)
                     decoder = JsonStreamDecoder()
-                    deadline = time.monotonic() + TIMEOUT
+                    deadline = time.monotonic() + effective_timeout
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -630,11 +638,15 @@ def _send_houdini(
     params: Dict[str, Any] = None,
     *,
     status_channel: bool = False,
+    timeout: float = None,
 ) -> dict:
     """Forward a typed command and preserve one structured result/error contract."""
     try:
         conn = get_job_status_connection() if status_channel else get_houdini_connection()
-        response = conn.send_command(cmd_type, params or {})
+        if timeout is not None:
+            response = conn.send_command(cmd_type, params or {}, timeout=timeout)
+        else:
+            response = conn.send_command(cmd_type, params or {})
         return normalize_response(response, origin=f"houdini.{cmd_type}")
     except ConnectionError as e:
         return failure(
@@ -877,6 +889,27 @@ def set_parameters(ctx: Context, path: str, parameters: Dict[str, Any]) -> dict:
     })
 
 @mcp.tool()
+def set_material_parameters(
+    ctx: Context,
+    material_path: str,
+    edits: Dict[str, Dict[str, Any]],
+    recook_lop: str = None,
+    force_cook: bool = True,
+) -> dict:
+    """Atomically batch-edit multiple child MaterialX/VOP shader parameters in one undo group
+    and optionally force-cook only the owning Solaris LOP (preserves Manual update mode).
+    """
+    payload = {
+        "material_path": material_path,
+        "edits": edits,
+        "force_cook": force_cook,
+    }
+    if recook_lop:
+        payload["recook_lop"] = recook_lop
+    return _send_houdini("set_material_parameters", payload, timeout=60.0)
+
+
+@mcp.tool()
 def connect_nodes(ctx: Context,
                   src_path: str,
                   dst_path: str,
@@ -891,6 +924,27 @@ def connect_nodes(ctx: Context,
         "input_index": input_index,
         "output_index": output_index,
     })
+
+
+@mcp.tool()
+def connect_vop_named(
+    ctx: Context,
+    src_path: str,
+    dst_path: str,
+    input_name: str,
+    output_name: str = None,
+    output_index: int = 0,
+) -> dict:
+    """Connect MaterialX or VOP shader nodes using explicit named input/output ports."""
+    payload = {
+        "src_path": src_path,
+        "dst_path": dst_path,
+        "input_name": input_name,
+        "output_index": output_index,
+    }
+    if output_name is not None:
+        payload["output_name"] = output_name
+    return _send_houdini("connect_vop_named", payload)
 
 @mcp.tool()
 def layout_children(ctx: Context, path: str = None) -> dict:
@@ -1042,6 +1096,81 @@ def render_specific_camera(ctx: Context,
             "karma_engine": karma_engine,
         },
     })
+
+
+@mcp.tool()
+def inspect_solaris_stage(
+    ctx: Context,
+    lop_path: str,
+    prim_prefix: str = "/",
+    prim_types: List[str] = None,
+    force_cook: bool = False,
+    offset: int = 0,
+    limit: int = 100,
+) -> dict:
+    """Inspect a Solaris LOP USD stage: cameras, lights, materials, RenderSettings, RenderVars/AOVs, and paginated prims."""
+    payload = {
+        "lop_path": lop_path,
+        "prim_prefix": prim_prefix,
+        "force_cook": force_cook,
+        "offset": offset,
+        "limit": limit,
+    }
+    if prim_types is not None:
+        payload["prim_types"] = prim_types
+    return _send_houdini("inspect_solaris_stage", payload, timeout=60.0)
+
+
+@mcp.tool()
+def render_solaris_preview(
+    ctx: Context,
+    lop_path: str,
+    camera_path: str = None,
+    width: int = 768,
+    height: int = None,
+    samples: int = 20,
+    engine: str = "cpu",
+    render_var: str = None,
+    recook_lops: List[str] = None,
+    output_path: str = None,
+    keep_file: bool = False,
+    timeout_s: float = 180.0,
+    queued: bool = False,
+) -> Any:
+    """Render a Karma preview directly from any Solaris LOP (preserving Manual update mode)
+    and return native MCP image content.
+    """
+    payload = {
+        "lop_path": lop_path,
+        "width": width,
+        "samples": samples,
+        "engine": engine,
+        "keep_file": keep_file,
+        "timeout_s": timeout_s,
+    }
+    if camera_path:
+        payload["camera_path"] = camera_path
+    if height is not None:
+        payload["height"] = height
+    if render_var:
+        payload["render_var"] = render_var
+    if recook_lops:
+        payload["recook_lops"] = recook_lops
+    if output_path:
+        payload["output_path"] = output_path
+
+    if queued:
+        return _send_houdini("start_job", {
+            "operation": "render_solaris_preview",
+            "parameters": payload,
+        })
+
+    envelope = _send_houdini(
+        "render_solaris_preview",
+        payload,
+        timeout=max(30.0, float(timeout_s) + 15.0),
+    )
+    return _image_tool_result(envelope)
 
 @mcp.tool()
 def capture_viewport_screenshot(
