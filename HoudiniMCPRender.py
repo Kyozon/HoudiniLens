@@ -1,4 +1,4 @@
-"""Temporary, non-destructive render helpers for HoudiniLens previews."""
+"""Temporary, non-destructive render helpers for HoudiniLens v2.0 previews."""
 
 import math
 import os
@@ -28,6 +28,26 @@ def _destroy(node):
             node.destroy()
         except Exception:
             pass
+
+
+def _resolve_karma_engine(karma_engine):
+    engine = str(karma_engine or "cpu").lower()
+    if engine == "auto":
+        try:
+            from .houdinilens_hardware import detect_hardware_profile
+        except ImportError:
+            try:
+                from houdinilens_hardware import detect_hardware_profile
+            except ImportError:
+                return "cpu"
+        profile = detect_hardware_profile()
+        rec = (profile.get("budget_gui_active") or {}).get("recommended_karma_engine", "cpu")
+        return "gpu" if rec == "xpu" else "cpu"
+    if engine == "xpu":
+        return "gpu"
+    if engine not in {"cpu", "gpu"}:
+        raise ValueError(f"Unsupported Karma engine: {karma_engine}")
+    return engine
 
 
 def find_displayed_geometry(target_paths=None):
@@ -101,7 +121,7 @@ def calculate_bounding_box(nodes):
     return {"min": mins, "max": maxs, "center": center}
 
 
-def setup_camera_rig(bbox_center, orthographic=False):
+def setup_camera_rig(bbox_center, orthographic=False, resolution=(512, 512)):
     """Create an owned temporary camera rig; never remove artist nodes.
 
     The returned null remains the compatibility return value. Its unique child
@@ -112,14 +132,15 @@ def setup_camera_rig(bbox_center, orthographic=False):
     center = obj.createNode("null", f"MCP_CAM_CENTER_{token}")
     camera = None
     try:
+        res_x, res_y = int(resolution[0]), int(resolution[1])
         camera = obj.createNode("cam", f"MCP_CAMERA_{token}")
         center.setPosition(hou.Vector2(0, 0))
         center.parmTuple("t").set(bbox_center)
         camera.setPosition(hou.Vector2(3, 0))
         camera.parmTuple("t").set(bbox_center)
         camera.parmTuple("r").set((0, 0, 0))
-        camera.parm("resx").set(512)
-        camera.parm("resy").set(512)
+        camera.parm("resx").set(res_x)
+        camera.parm("resy").set(res_y)
         if camera.parm("aspect"):
             camera.parm("aspect").set(1.0)
         if camera.parm("projection"):
@@ -172,11 +193,9 @@ def adjust_camera_to_fit_bbox(camera, bbox, padding_factor=1.1):
         distance = max(5.0, radius * 2.5)
     else:
         half_fov = max(min(horizontal, vertical) / 2.0, math.radians(1.0))
-        # The sphere fits at this distance at every azimuth/elevation.
         distance = max(5.0, radius / math.sin(half_fov))
     rotation = camera.parmTuple("r").eval() if camera.parmTuple("r") else (0, 0, 0)
     rx, ry, rz = (math.radians(float(value)) for value in rotation)
-    # Rotate the camera's local -Z view direction by its XYZ Euler rotation.
     forward = (
         -math.sin(ry) * math.cos(rx) * math.cos(rz) - math.sin(rx) * math.sin(rz),
         -math.sin(ry) * math.cos(rx) * math.sin(rz) + math.sin(rx) * math.cos(rz),
@@ -190,18 +209,22 @@ def _resolve_engine(render_engine):
     if engine not in {"opengl", "flipbook", "karma", "mantra"}:
         raise ValueError(f"Unsupported render engine: {render_engine}")
     if engine == "opengl":
-        return "flipbook"  # createNode fallback handles pre-H22 installations.
+        return "flipbook"
     return engine
 
 
 def setup_render_node(render_engine="opengl", karma_engine="cpu", render_path=None,
                       camera_path=None, view_name=None, rotation=None, is_ortho=False,
-                      target_paths=None):
+                      target_paths=None, image_format="jpg"):
     """Create a uniquely named temporary ROP and return ``(node, filepath)``."""
     engine = _resolve_engine(render_engine)
-    karma_engine = str(karma_engine).lower()
-    if engine == "karma" and karma_engine not in {"cpu", "gpu"}:
-        raise ValueError(f"Unsupported Karma engine: {karma_engine}")
+    if engine == "karma":
+        karma_engine = _resolve_karma_engine(karma_engine)
+    else:
+        karma_engine = str(karma_engine).lower()
+    ext = str(image_format or "jpg").lower().lstrip(".")
+    if ext not in {"jpg", "jpeg", "png", "exr"}:
+        raise ValueError(f"Unsupported image format: {image_format}")
     out = hou.node("/out")
     if out is None:
         raise RuntimeError("Houdini /out context is unavailable")
@@ -223,7 +246,7 @@ def setup_render_node(render_engine="opengl", karma_engine="cpu", render_path=No
         directory = _render_directory(render_path)
         view = _safe_name(view_name or ("rot_%s" % "_".join(str(int(v)) for v in rotation) if rotation else "view"))
         projection = "ortho" if is_ortho else "persp"
-        filepath = os.path.join(directory, f"houdinilens_{view}_{projection}_{token}.jpg")
+        filepath = os.path.join(directory, f"houdinilens_{view}_{projection}_{token}.{ext}")
         camera = hou.node(camera_path) if camera_path else None
         if camera is None:
             raise ValueError(f"Camera not found at path: {camera_path}")
@@ -248,8 +271,6 @@ def setup_render_node(render_engine="opengl", karma_engine="cpu", render_path=No
             if node.parm(name):
                 node.parm(name).set(filepath)
         if target_paths:
-            # Preview bounds were measured from displayed SOPs, so render the
-            # same geometry even when an object's render flag points elsewhere.
             if node.parm("sopsource"):
                 node.parm("sopsource").set(0)
             target_spec = " ".join(str(path) for path in target_paths)
@@ -265,23 +286,39 @@ def setup_render_node(render_engine="opengl", karma_engine="cpu", render_path=No
 
 
 def _render_one(bbox, rotation, orthographic, render_path, render_engine, karma_engine, view_name,
-                target_paths=None):
-    rig = setup_camera_rig(bbox["center"], orthographic)
+                target_paths=None, resolution=(512, 512), image_format="jpg"):
+    try:
+        rig = setup_camera_rig(bbox["center"], orthographic, resolution=resolution)
+    except TypeError:
+        rig = setup_camera_rig(bbox["center"], orthographic)
     camera = _camera_from_rig(rig)
     render_node = None
     try:
         rotate_camera_center(rig, rotation)
         adjust_camera_to_fit_bbox(camera, bbox)
-        render_node, filepath = setup_render_node(
-            render_engine=render_engine,
-            karma_engine=karma_engine,
-            render_path=render_path,
-            camera_path=camera.path(),
-            view_name=view_name,
-            rotation=rotation,
-            is_ortho=orthographic,
-            target_paths=target_paths,
-        )
+        try:
+            render_node, filepath = setup_render_node(
+                render_engine=render_engine,
+                karma_engine=karma_engine,
+                render_path=render_path,
+                camera_path=camera.path(),
+                view_name=view_name,
+                rotation=rotation,
+                is_ortho=orthographic,
+                target_paths=target_paths,
+                image_format=image_format,
+            )
+        except TypeError:
+            render_node, filepath = setup_render_node(
+                render_engine=render_engine,
+                karma_engine=karma_engine,
+                render_path=render_path,
+                camera_path=camera.path(),
+                view_name=view_name,
+                rotation=rotation,
+                is_ortho=orthographic,
+                target_paths=target_paths,
+            )
         render_node.render()
         return filepath, camera.path()
     finally:
@@ -292,20 +329,28 @@ def _render_one(bbox, rotation, orthographic, render_path, render_engine, karma_
 
 def render_single_view(orthographic=False, rotation=(0, 90, 0), render_path=None,
                        render_engine="opengl", karma_engine="cpu", target_paths=None,
-                       return_camera_path=False):
+                       return_camera_path=False, resolution=(512, 512), image_format="jpg"):
     targets = find_displayed_geometry(target_paths)
     bbox = calculate_bounding_box(targets)
     if bbox is None:
         return None
-    filepath, camera_path = _render_one(
-        bbox, rotation, orthographic, render_path, render_engine, karma_engine, "single",
-        [node.path() for node in targets] if target_paths else None,
-    )
+    if resolution == (512, 512) and image_format == "jpg":
+        filepath, camera_path = _render_one(
+            bbox, rotation, orthographic, render_path, render_engine, karma_engine, "single",
+            [node.path() for node in targets] if target_paths else None,
+        )
+    else:
+        filepath, camera_path = _render_one(
+            bbox, rotation, orthographic, render_path, render_engine, karma_engine, "single",
+            [node.path() for node in targets] if target_paths else None,
+            resolution=resolution, image_format=image_format,
+        )
     return (filepath, camera_path) if return_camera_path else filepath
 
 
 def render_quad_view(orthographic=True, render_path=None, render_engine="opengl",
-                     karma_engine="cpu", target_paths=None, return_camera_path=False):
+                     karma_engine="cpu", target_paths=None, return_camera_path=False,
+                     resolution=(512, 512), image_format="jpg"):
     targets = find_displayed_geometry(target_paths)
     bbox = calculate_bounding_box(targets)
     if bbox is None:
@@ -318,15 +363,52 @@ def render_quad_view(orthographic=True, render_path=None, render_engine="opengl"
     ]
     results = []
     for name, rotation, is_ortho in views:
-        result = _render_one(
-            bbox, rotation, is_ortho, render_path, render_engine, karma_engine, name,
-            [node.path() for node in targets] if target_paths else None,
-        )
+        if resolution == (512, 512) and image_format == "jpg":
+            result = _render_one(
+                bbox, rotation, is_ortho, render_path, render_engine, karma_engine, name,
+                [node.path() for node in targets] if target_paths else None,
+            )
+        else:
+            result = _render_one(
+                bbox, rotation, is_ortho, render_path, render_engine, karma_engine, name,
+                [node.path() for node in targets] if target_paths else None,
+                resolution=resolution, image_format=image_format,
+            )
         results.append(result if return_camera_path else result[0])
     return results
 
 
-def render_specific_camera(camera_path, render_path=None, render_engine="opengl", karma_engine="cpu"):
+def render_turntable(views=6, elevation=-20.0, render_path=None, render_engine="opengl",
+                     karma_engine="auto", target_paths=None, resolution=(512, 512),
+                     image_format="png"):
+    """Render evenly spaced turntable angles around the target bounding box."""
+    targets = find_displayed_geometry(target_paths)
+    bbox = calculate_bounding_box(targets)
+    if bbox is None:
+        return []
+    count = max(2, min(int(views), 24))
+    target_list = [node.path() for node in targets] if target_paths else None
+    results = []
+    for idx in range(count):
+        yaw = idx * (360.0 / count)
+        filepath, camera_path = _render_one(
+            bbox,
+            (float(elevation), float(yaw), 0.0),
+            False,
+            render_path,
+            render_engine,
+            karma_engine,
+            f"turntable_{idx:02d}_{int(round(yaw))}",
+            target_list,
+            resolution=resolution,
+            image_format=image_format,
+        )
+        results.append({"index": idx, "yaw": yaw, "filepath": filepath, "camera_path": camera_path})
+    return results
+
+
+def render_specific_camera(camera_path, render_path=None, render_engine="opengl",
+                           karma_engine="cpu", image_format="jpg"):
     camera = hou.node(camera_path)
     if camera is None or camera.type().name() != "cam":
         return None
@@ -336,7 +418,7 @@ def render_specific_camera(camera_path, render_path=None, render_engine="opengl"
         render_node, filepath = setup_render_node(
             render_engine=render_engine, karma_engine=karma_engine,
             render_path=render_path, camera_path=camera_path,
-            view_name=camera.name(), is_ortho=ortho,
+            view_name=camera.name(), is_ortho=ortho, image_format=image_format,
         )
         render_node.render()
         return filepath

@@ -1,5 +1,7 @@
 import hou
 import json
+import array
+import math
 import threading
 import socket
 import time
@@ -7,47 +9,89 @@ import requests
 import tempfile
 import traceback
 import os
+import re
 import shutil
 import subprocess
 import sys
 import difflib
 import hashlib
-from collections import deque
+from collections import deque, OrderedDict
 from datetime import datetime, timezone
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None
 try:
     from PySide2 import QtWidgets, QtCore
 except ImportError:
     from PySide6 import QtWidgets, QtCore
 import io
 from contextlib import redirect_stdout, redirect_stderr
-import base64 # Added for encoding
+import base64
 
 # Imports for OPUS import
 import zipfile
 from urllib.parse import urlparse
-import uuid # For unique temp dirs and file processing
-from collections import OrderedDict
-from .houdinilens_transport import JsonStreamDecoder, encode_frame
-from .houdinilens_contracts import failure, find_non_finite_numbers, paginate, success
-from .houdinilens_graph import GraphPatchMixin
-from .houdinilens_hda import HdaInspectionMixin
+import uuid
 
-# --- NEW: Import render functions ---
-# try:
-from .HoudiniMCPRender import *
-# HMCPLib = HoudiniMCPRender # Alias for easier use
+try:
+    from .houdinilens_transport import JsonStreamDecoder, encode_frame
+    from .houdinilens_contracts import failure, find_non_finite_numbers, paginate, success
+    from .houdinilens_graph import GraphPatchMixin
+    from .houdinilens_hda import HdaInspectionMixin
+    from .houdinilens_code import CodeAuthoringMixin
+    from .houdinilens_index import SceneIndexMixin
+    from .houdinilens_profiler import ProfilerMixin
+    from .houdinilens_hardware import detect_hardware_profile
+    from .houdinilens_sessions import SessionRegistry
+    from .houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
+    from .houdinilens_docs import search_houdini_docs as _search_houdini_docs
+    from .houdinilens_vision import (
+        analyze_image_framing as _analyze_image_framing,
+        compare_images as _compare_images,
+        compose_contact_sheet as _compose_contact_sheet,
+    )
+except ImportError:
+    from houdinilens_transport import JsonStreamDecoder, encode_frame
+    from houdinilens_contracts import failure, find_non_finite_numbers, paginate, success
+    from houdinilens_graph import GraphPatchMixin
+    from houdinilens_hda import HdaInspectionMixin
+    from houdinilens_code import CodeAuthoringMixin
+    from houdinilens_index import SceneIndexMixin
+    from houdinilens_profiler import ProfilerMixin
+    from houdinilens_hardware import detect_hardware_profile
+    from houdinilens_sessions import SessionRegistry
+    from houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
+    from houdinilens_docs import search_houdini_docs as _search_houdini_docs
+    from houdinilens_vision import (
+        analyze_image_framing as _analyze_image_framing,
+        compare_images as _compare_images,
+        compose_contact_sheet as _compose_contact_sheet,
+    )
+
+# Render helpers (unit tests may inject an empty stub module).
+try:
+    from .HoudiniMCPRender import *
+except ImportError:
+    try:
+        from HoudiniMCPRender import *
+    except ImportError:
+        pass
 print("HoudiniMCPRender module loaded successfully.")
-# except ImportError:
-#     HMCPLib = None
-#     print("Warning: HoudiniMCPRender.py not found or failed to import. Rendering tools will be unavailable.")
-# ----------------------------------
 
-# Info about the extension (optional metadata)
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (1, 1, 0)
-EXTENSION_DESCRIPTION = "Inspect, edit, validate, and review live Houdini sessions via MCP"
+EXTENSION_VERSION = (2, 0, 0)
+EXTENSION_DESCRIPTION = "Inspect, edit, validate, profile, and visually review live SideFX Houdini sessions via MCP"
+PROTOCOL_VERSION = 3
 
-class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
+
+class HoudiniMCPServer(
+    GraphPatchMixin,
+    HdaInspectionMixin,
+    CodeAuthoringMixin,
+    SceneIndexMixin,
+    ProfilerMixin,
+):
     MAX_RETAINED_JOBS = 50
     MAX_CLIENTS = 16
     MAX_RETAINED_OPERATIONS = 256
@@ -59,18 +103,22 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         "layout_children", "layout_graph", "set_flags",
         "execute_code", "set_material", "import_opus_url",
         "render_single_view", "render_quad_view", "render_specific_camera",
-        "render_solaris_preview", "capture_viewport_screenshot",
+        "render_solaris_preview", "render_turntable", "capture_viewport_screenshot",
         "start_job", "cancel_job",
         "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
+        "author_node_code", "configure_hda_interface", "update_hda_definition",
+        "navigate_ui", "manage_scene",
     })
 
-    def __init__(self, host='localhost', port=None):
+    def __init__(self, host='localhost', port=None, session_kind=None, session_id=None):
         self.host = host
         self.port = int(port if port is not None else os.getenv("HOUDINILENS_PORT", "9877"))
         self.running = False
         self.socket = None
         self.client = None
         self.clients = {}
+        self.client_notifiers = {}
+        self.server_notifier = None
         self.operation_lock = threading.RLock()
         self.operation_ledger = OrderedDict()
         self.operation_history = {}
@@ -84,9 +132,100 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         self.job_queue = deque()
         self.active_job_id = None
         self.job_lock = threading.RLock()
+        self.bg_runner = BackgroundSubprocessRunner(max_workers=4)
+        self._session_registry = SessionRegistry()
+        self._session_id = str(session_id or os.getenv("HOUDINILENS_SESSION_ID") or uuid.uuid4())
+        if session_kind:
+            self._session_kind = session_kind
+        else:
+            env_kind = os.getenv("HOUDINILENS_SESSION_KIND")
+            if env_kind in {"gui", "headless_primary", "headless_worker"}:
+                self._session_kind = env_kind
+            else:
+                ui_ok = False
+                try:
+                    ui_ok = bool(hou.isUIAvailable()) if hasattr(hou, "isUIAvailable") else False
+                except Exception:
+                    ui_ok = False
+                self._session_kind = "gui" if ui_ok else "headless_primary"
+
+    @staticmethod
+    def _qt_read_notifier_type():
+        notifier_cls = getattr(QtCore, "QSocketNotifier", None)
+        if notifier_cls is None:
+            return None
+        if hasattr(notifier_cls, "Read"):
+            return notifier_cls.Read
+        type_enum = getattr(notifier_cls, "Type", None)
+        return getattr(type_enum, "Read", None) if type_enum is not None else None
+
+    def _attach_server_notifier(self):
+        notifier_cls = getattr(QtCore, "QSocketNotifier", None)
+        read_type = self._qt_read_notifier_type()
+        if notifier_cls is None or read_type is None or self.socket is None:
+            return
+        try:
+            notifier = notifier_cls(self.socket.fileno(), read_type)
+            notifier.activated.connect(self._process_server)
+            notifier.setEnabled(True)
+            self.server_notifier = notifier
+        except Exception:
+            self.server_notifier = None
+
+    def _attach_client_notifier(self, client):
+        notifier_cls = getattr(QtCore, "QSocketNotifier", None)
+        read_type = self._qt_read_notifier_type()
+        if notifier_cls is None or read_type is None:
+            return
+        try:
+            notifier = notifier_cls(client.fileno(), read_type)
+            notifier.activated.connect(self._process_server)
+            notifier.setEnabled(True)
+            self.client_notifiers[client] = notifier
+        except Exception:
+            pass
+
+    def _detach_client_notifier(self, client):
+        notifier = self.client_notifiers.pop(client, None)
+        if notifier is not None:
+            try:
+                notifier.setEnabled(False)
+                if hasattr(notifier, "deleteLater"):
+                    notifier.deleteLater()
+            except Exception:
+                pass
+
+    def _register_in_registry(self):
+        try:
+            hip_file = ""
+            if hasattr(hou, "hipFile") and callable(getattr(hou.hipFile, "name", None)):
+                hip_file = str(hou.hipFile.name() or "")
+            ver = None
+            if callable(getattr(hou, "applicationVersionString", None)):
+                ver = str(hou.applicationVersionString())
+            self._session_registry.register_session(
+                host=self.host,
+                port=self.port,
+                status_port=self.port + 1,
+                kind=self._session_kind,
+                session_id=self._session_id,
+                pid=os.getpid(),
+                hip_file=hip_file,
+                houdini_version=ver,
+                protocol_version=PROTOCOL_VERSION,
+                metadata={"extension_version": list(EXTENSION_VERSION)},
+            )
+        except Exception:
+            pass
+
+    def _unregister_from_registry(self):
+        try:
+            self._session_registry.unregister_session(self._session_id)
+        except Exception:
+            pass
 
     def start(self):
-        """Begin listening on the given port; sets up a QTimer to poll for data."""
+        """Begin listening on the given port; uses QSocketNotifier + QTimer fallback."""
         self.running = True
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -96,21 +235,39 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             self.socket.listen(self.MAX_CLIENTS)
             self.socket.setblocking(False)
             self._start_status_server()
+            self._attach_server_notifier()
 
-            # Create a timer in the main thread to process server events
-            self.timer = QtCore.QTimer()
-            self.timer.timeout.connect(self._process_server)
-            self.timer.start(100)  # 100ms interval
+            if hasattr(QtCore, "QTimer"):
+                self.timer = QtCore.QTimer()
+                self.timer.timeout.connect(self._process_server)
+                # Fast housekeeping fallback (25ms) alongside socket-read wakeups.
+                self.timer.start(25)
 
-            print(f"HoudiniLens server started on {self.host}:{self.port}")
+            self._register_in_registry()
+            print(f"HoudiniLens v2.0 server started on {self.host}:{self.port} ({self._session_kind})")
         except Exception as e:
             print(f"Failed to start server: {str(e)}")
             self.stop()
 
+    def run_headless_forever(self, poll_interval=0.05):
+        """Serve requests in a Qt-free ``selectors`` event loop (for ``hython`` workers)."""
+        runner = HeadlessServerRunner(self, poll_interval=poll_interval)
+        runner.serve_forever()
+
     def stop(self):
-        """Stop listening; close sockets and timers."""
+        """Stop listening; close sockets, notifiers, timers, and background workers."""
         self.running = False
         self.status_running = False
+        if self.server_notifier is not None:
+            try:
+                self.server_notifier.setEnabled(False)
+                if hasattr(self.server_notifier, "deleteLater"):
+                    self.server_notifier.deleteLater()
+            except Exception:
+                pass
+            self.server_notifier = None
+        for client in list(self.client_notifiers):
+            self._detach_client_notifier(client)
         if self.timer:
             self.timer.stop()
             self.timer = None
@@ -132,6 +289,10 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             and self.status_thread is not threading.current_thread()
         ):
             self.status_thread.join(timeout=1.0)
+        if getattr(self, "bg_runner", None) is not None:
+            self.bg_runner.shutdown(wait=False)
+            self.bg_runner = BackgroundSubprocessRunner(max_workers=4)
+        self._unregister_from_registry()
         self.socket = None
         self.client = None
         self.status_socket = None
@@ -239,6 +400,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                     client, address = self.socket.accept()
                     client.setblocking(False)
                     self.clients[client] = {"decoder": JsonStreamDecoder(), "out": bytearray(), "framed": None}
+                    self._attach_client_notifier(client)
                     print(f"Connected to client: {address}")
                 except BlockingIOError:
                     break
@@ -276,6 +438,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                     continue
                 except (ConnectionError, OSError, ValueError, UnicodeError) as e:
                     print(f"Closing HoudiniLens client: {e}")
+                    self._detach_client_notifier(client)
                     try:
                         client.close()
                     except OSError:
@@ -404,19 +567,15 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                 snapshot["retryable"] = False
             return snapshot
 
-    def _execute_command_internal(self, command):
-        """
-        Internal dispatcher that looks up 'cmd_type' from the JSON,
-        calls the relevant function, and returns a JSON-friendly dict.
-        """
-        cmd_type = command.get("type")
-        params = command.get("params", {})
-
-        # Always-available handlers
+    def _command_handlers(self):
         handlers = {
             "inspect_hda": self.inspect_hda,
             "create_hda_from_subnet": self.create_hda_from_subnet,
+            "configure_hda_interface": self.configure_hda_interface,
+            "update_hda_definition": self.update_hda_definition,
+            "audit_hda_portability": self.audit_hda_portability,
             "get_session_capabilities": self.get_session_capabilities,
+            "get_hardware_profile": self.get_hardware_profile,
             "get_graph_revision": self.get_graph_revision,
             "apply_graph_patch": self.apply_graph_patch,
             "get_patch_status": self.get_patch_status,
@@ -425,6 +584,17 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "get_current_context": self.get_current_context,
             "get_selection": self.get_selection,
             "get_network": self.get_network,
+            "inspect_network": self.inspect_network,
+            "inspect_nodes": self.inspect_nodes,
+            "trace_dependencies": self.trace_dependencies,
+            "audit_scene": self.audit_scene,
+            "search_houdini_docs": self.search_houdini_docs,
+            "author_node_code": self.author_node_code,
+            "profile_network": self.profile_network,
+            "compare_renders": self.compare_renders,
+            "compose_contact_sheet": self.compose_contact_sheet,
+            "navigate_ui": self.navigate_ui,
+            "manage_scene": self.manage_scene,
             "create_node": self.create_node,
             "modify_node": self.modify_node,
             "delete_node": self.delete_node,
@@ -440,10 +610,10 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "set_material": self.set_material,
             "get_asset_lib_status": self.get_asset_lib_status,
             "import_opus_url": self.handle_import_opus_url,
-            # Add new render handlers
             "render_single_view": self.handle_render_single_view,
             "render_quad_view": self.handle_render_quad_view,
             "render_specific_camera": self.handle_render_specific_camera,
+            "render_turntable": self.handle_render_turntable,
             "inspect_solaris_stage": self.inspect_solaris_stage,
             "render_solaris_preview": self.handle_render_solaris_preview,
             "capture_viewport_screenshot": self.capture_viewport_screenshot,
@@ -460,15 +630,23 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "get_geometry_summary": self.get_geometry_summary,
             "validate_node": self.validate_node,
         }
-
-        # If user has toggled asset library usage
-        if getattr(hou.session, "houdinimcp_use_assetlib", False):
-            asset_handlers = {
+        _hou_session = getattr(hou, "session", None)
+        if _hou_session is not None and getattr(_hou_session, "houdinimcp_use_assetlib", False):
+            handlers.update({
                 "get_asset_categories": self.get_asset_categories,
                 "search_assets": self.search_assets,
                 "import_asset": self.import_asset,
-            }
-            handlers.update(asset_handlers)
+            })
+        return handlers
+
+    def _execute_command_internal(self, command):
+        """
+        Internal dispatcher that looks up 'cmd_type' from the JSON,
+        calls the relevant function, and returns a JSON-friendly dict.
+        """
+        cmd_type = command.get("type")
+        params = command.get("params", {})
+        handlers = self._command_handlers()
 
         handler = handlers.get(cmd_type)
         if not handler:
@@ -540,16 +718,21 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "render_single_view": self.handle_render_single_view,
             "render_quad_view": self.handle_render_quad_view,
             "render_specific_camera": self.handle_render_specific_camera,
+            "render_turntable": self.handle_render_turntable,
             "render_solaris_preview": self.handle_render_solaris_preview,
             "capture_viewport_screenshot": self.capture_viewport_screenshot,
             "import_opus_url": self.handle_import_opus_url,
             "get_cook_diagnostics": self.get_cook_diagnostics,
             "get_geometry_summary": self.get_geometry_summary,
             "validate_node": self.validate_node,
+            "profile_network": self.profile_network,
         }
 
+    def _async_subprocess_operations(self):
+        return frozenset({"render_solaris_preview"})
+
     def start_job(self, operation, parameters=None):
-        """Queue a supported main-thread operation; this does not run HOM in a worker."""
+        """Queue a main-thread or background-subprocess operation."""
         operations = self._job_operations()
         if operation not in operations:
             raise ValueError(
@@ -559,6 +742,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         if parameters is not None and not isinstance(parameters, dict):
             raise ValueError("parameters must be a dictionary")
 
+        is_bg = operation in self._async_subprocess_operations()
         with self.job_lock:
             self._prune_jobs()
             now = self._utc_now()
@@ -570,9 +754,13 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                 "state": "queued",
                 "progress": 0,
                 "phase": "queued",
-                "execution": "houdini_main_thread",
-                "cancellation": "queued_only",
-                "message": "Queued for execution on Houdini's main thread.",
+                "execution": "background_subprocess" if is_bg else "houdini_main_thread",
+                "cancellation": "cooperative_subprocess" if is_bg else "queued_only",
+                "message": (
+                    "Queued for non-blocking background execution."
+                    if is_bg
+                    else "Queued for execution on Houdini's main thread."
+                ),
                 "created_at": now,
                 "updated_at": now,
                 "can_cancel": True,
@@ -581,6 +769,49 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             }
             self.job_queue.append(job_id)
             return self._job_snapshot(self.jobs[job_id])
+
+    def _finalize_job(self, job, ok, payload):
+        with self.job_lock:
+            if job.get("state") == "cancelled":
+                job["updated_at"] = self._utc_now()
+                self._prune_jobs()
+                return
+            if not ok:
+                exc = payload
+                job.update({
+                    "state": "failed",
+                    "phase": "failed",
+                    "progress": 100,
+                    "can_cancel": False,
+                    "message": "Houdini operation failed.",
+                    "error": {
+                        "code": "job_failed",
+                        "message": str(exc),
+                        "origin": f"houdini.job.{job['operation']}",
+                        "retryable": False,
+                        "details": {"exception_type": type(exc).__name__},
+                    },
+                })
+            elif isinstance(payload, dict) and payload.get("status") == "error":
+                job.update({
+                    "state": "failed",
+                    "phase": "failed",
+                    "progress": 100,
+                    "can_cancel": False,
+                    "message": "Houdini operation failed.",
+                    "error": payload.get("error") or payload,
+                })
+            else:
+                job.update({
+                    "state": "completed",
+                    "phase": "completed",
+                    "progress": 100,
+                    "can_cancel": False,
+                    "message": "Completed successfully.",
+                    "result": payload,
+                })
+            job["updated_at"] = self._utc_now()
+            self._prune_jobs()
 
     def _process_next_job(self):
         with self.job_lock:
@@ -598,58 +829,61 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                 return
 
             operations = self._job_operations()
+            is_bg = job.get("execution") == "background_subprocess"
             self.active_job_id = job_id
             job.update({
                 "state": "running",
                 "progress": None,
-                "phase": job["operation"],
-                "message": "Executing in Houdini.",
+                "phase": "preparing_stage" if is_bg else job["operation"],
+                "message": "Preparing background job." if is_bg else "Executing in Houdini.",
                 "updated_at": self._utc_now(),
-                "can_cancel": False,
+                "can_cancel": is_bg,
             })
             operation = operations[job["operation"]]
             parameters = dict(job["parameters"])
 
-        try:
-            result = operation(**parameters)
-            with self.job_lock:
-                if isinstance(result, dict) and result.get("status") == "error":
-                    job.update({
-                        "state": "failed",
-                        "phase": "failed",
-                        "progress": 100,
-                        "message": "Houdini operation failed.",
-                        "error": result.get("error") or result,
-                    })
-                else:
-                    job.update({
-                        "state": "completed",
-                        "phase": "completed",
-                        "progress": 100,
-                        "message": "Completed successfully.",
-                        "result": result,
-                    })
-        except Exception as exc:
+        if is_bg and job["operation"] == "render_solaris_preview":
+            try:
+                prepared = self._prepare_solaris_preview(**parameters)
+            except Exception as exc:
+                self._finalize_job(job, False, exc)
+                with self.job_lock:
+                    self.active_job_id = None
+                return
+
             with self.job_lock:
                 job.update({
-                    "state": "failed",
-                    "phase": "failed",
-                    "progress": 100,
-                    "message": "Houdini operation failed.",
-                    "error": {
-                        "code": "job_failed",
-                        "message": str(exc),
-                        "origin": f"houdini.job.{job['operation']}",
-                        "retryable": False,
-                        "details": {"exception_type": type(exc).__name__},
-                    },
+                    "phase": "rendering_subprocess",
+                    "message": "Rendering via background husk subprocess.",
+                    "updated_at": self._utc_now(),
+                    "can_cancel": True,
                 })
+                # Release main-thread slot so GUI and subsequent jobs remain responsive.
+                self.active_job_id = None
+
+            def _bg_task(cancel_event, register_proc):
+                return self._execute_prepared_solaris_preview(
+                    prepared,
+                    job_id=job_id,
+                    cancel_event=cancel_event,
+                )
+
+            self.bg_runner.submit(
+                job_id,
+                _bg_task,
+                on_complete=lambda ok, payload: self._finalize_job(job, ok, payload),
+            )
+            return
+
+        try:
+            result = operation(**parameters)
+            self._finalize_job(job, True, result)
+        except Exception as exc:
+            self._finalize_job(job, False, exc)
             traceback.print_exc()
         finally:
             with self.job_lock:
-                job["updated_at"] = self._utc_now()
                 self.active_job_id = None
-                self._prune_jobs()
 
     def get_job_status(self, job_id):
         with self.job_lock:
@@ -701,6 +935,23 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                 self._prune_jobs()
                 return snapshot
             if job["state"] == "running":
+                if job.get("execution") == "background_subprocess":
+                    cancelled = self.bg_runner.cancel(job_id)
+                    job.update({
+                        "state": "cancelled",
+                        "phase": "cancelled",
+                        "progress": 100,
+                        "message": (
+                            "Cancelled running background subprocess."
+                            if cancelled
+                            else "Cancellation requested for background job."
+                        ),
+                        "updated_at": self._utc_now(),
+                        "can_cancel": False,
+                    })
+                    snapshot = self._job_snapshot(job)
+                    self._prune_jobs()
+                    return snapshot
                 raise RuntimeError(
                     "This Houdini operation is already running on the main thread and cannot be interrupted safely."
                 )
@@ -720,7 +971,12 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
 
     def get_asset_lib_status(self):
         """Checks if the user toggled asset library usage in hou.session."""
-        use_assetlib = getattr(hou.session, "houdinimcp_use_assetlib", False)
+        _hou_session = getattr(hou, "session", None)
+        use_assetlib = (
+            bool(getattr(_hou_session, "houdinimcp_use_assetlib", False))
+            if _hou_session is not None
+            else False
+        )
         msg = ("Asset library usage is enabled."
                if use_assetlib
                else "Asset library usage is disabled.")
@@ -1318,6 +1574,66 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             return len(geometry.prims())
         return sum(len(primitive.vertices()) for primitive in geometry.prims())
 
+    def _scan_bulk_float_attrib(self, geometry, scope, attribute, expected_elements, max_elements):
+        """Scan Float attribute values via C-speed bulk buffer API when available."""
+        method_name = {
+            "point": "pointFloatAttribValuesAsString",
+            "primitive": "primFloatAttribValuesAsString",
+            "vertex": "vertexFloatAttribValuesAsString",
+        }.get(scope)
+        bulk_fn = getattr(geometry, method_name, None) if method_name else None
+        if not callable(bulk_fn):
+            return None
+        try:
+            is_array = bool(self._safe_metadata(attribute, "isArrayType", False))
+            if is_array:
+                return None
+            attr_size = int(self._safe_metadata(attribute, "size", 1) or 1)
+            raw_bytes = bulk_fn(attribute.name())
+            if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+                return None
+        except Exception:
+            return None
+
+        total_floats = len(raw_bytes) // 4
+        max_floats = min(total_floats, max_elements * max(1, attr_size))
+        invalid = []
+        invalid_count = 0
+        attr_name = attribute.name()
+
+        if _np is not None:
+            buf = _np.frombuffer(raw_bytes, dtype=_np.float32, count=max_floats)
+            bad_mask = ~_np.isfinite(buf)
+            invalid_count = int(_np.count_nonzero(bad_mask))
+            if invalid_count:
+                bad_indices = _np.flatnonzero(bad_mask)[:100]
+                for flat_idx in bad_indices.tolist():
+                    elem_idx = flat_idx // attr_size
+                    comp_idx = flat_idx % attr_size
+                    val = float(buf[flat_idx])
+                    suffix = f"[{comp_idx}]" if attr_size > 1 else ""
+                    invalid.append({"path": f"{scope}[{elem_idx}].{attr_name}{suffix}", "value": str(val)})
+        else:
+            floats = array.array("f")
+            floats.frombytes(raw_bytes[:max_floats * 4])
+            isfinite = math.isfinite
+            for flat_idx, val in enumerate(floats):
+                if not isfinite(val):
+                    invalid_count += 1
+                    if len(invalid) < 100:
+                        elem_idx = flat_idx // attr_size
+                        comp_idx = flat_idx % attr_size
+                        suffix = f"[{comp_idx}]" if attr_size > 1 else ""
+                        invalid.append({"path": f"{scope}[{elem_idx}].{attr_name}{suffix}", "value": str(val)})
+
+        scanned_elems = min(expected_elements, max_elements)
+        return {
+            "scanned_elements": scanned_elems,
+            "scanned_values": max_floats,
+            "invalid": invalid,
+            "invalid_count": invalid_count,
+        }
+
     def _numeric_integrity(self, geometry, max_elements=10000):
         if max_elements < 1:
             raise ValueError("max_elements must be at least 1")
@@ -1332,6 +1648,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         truncated = False
         coverage = {}
         unreadable_values = 0
+        used_bulk_buffer = False
 
         for scope, attributes in scope_specs:
             expected_elements = self._geometry_count(geometry, scope)
@@ -1348,24 +1665,52 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                     "complete": True,
                 }
                 continue
-            for element_index, element in enumerate(self._geometry_iter(geometry, scope)):
-                if element_index >= max_elements:
-                    truncated = True
-                    break
-                scanned_elements += 1
-                for attribute in numeric_attributes:
-                    try:
-                        value = element.attribValue(attribute)
-                    except Exception:
-                        unreadable_values += 1
-                        continue
-                    scanned_values += 1
-                    found = find_non_finite_numbers(
-                        value,
-                        f"{scope}[{element_index}].{attribute.name()}",
+
+            # Try C-speed bulk float buffers first; keep element fallback for Int or mocks.
+            remaining_attribs = []
+            bulk_scanned_elems = None
+            for attribute in numeric_attributes:
+                if self._enum_name(attribute.dataType()) == "Float":
+                    bulk_res = self._scan_bulk_float_attrib(
+                        geometry, scope, attribute, expected_elements, max_elements
                     )
-                    invalid_count += len(found)
-                    invalid.extend(found[:max(0, 100 - len(invalid))])
+                    if bulk_res is not None:
+                        used_bulk_buffer = True
+                        scanned_values += bulk_res["scanned_values"]
+                        invalid_count += bulk_res["invalid_count"]
+                        invalid.extend(bulk_res["invalid"][:max(0, 100 - len(invalid))])
+                        bulk_scanned_elems = (
+                            bulk_res["scanned_elements"]
+                            if bulk_scanned_elems is None
+                            else min(bulk_scanned_elems, bulk_res["scanned_elements"])
+                        )
+                        continue
+                remaining_attribs.append(attribute)
+
+            if remaining_attribs:
+                for element_index, element in enumerate(self._geometry_iter(geometry, scope)):
+                    if element_index >= max_elements:
+                        truncated = True
+                        break
+                    scanned_elements += 1
+                    for attribute in remaining_attribs:
+                        try:
+                            value = element.attribValue(attribute)
+                        except Exception:
+                            unreadable_values += 1
+                            continue
+                        scanned_values += 1
+                        found = find_non_finite_numbers(
+                            value,
+                            f"{scope}[{element_index}].{attribute.name()}",
+                        )
+                        invalid_count += len(found)
+                        invalid.extend(found[:max(0, 100 - len(invalid))])
+                if bulk_scanned_elems is not None:
+                    scanned_elements = min(scanned_elements, bulk_scanned_elems)
+            elif bulk_scanned_elems is not None:
+                scanned_elements = bulk_scanned_elems
+
             scope_truncated = expected_elements > scanned_elements
             truncated = truncated or scope_truncated
             coverage[scope] = {
@@ -1392,10 +1737,6 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             invalid_count += len(found)
             invalid.extend(found[:max(0, 100 - len(invalid))])
 
-        detail_attributes = [
-            attribute for attribute in geometry.globalAttribs()
-            if self._enum_name(attribute.dataType()) in {"Float", "Int"}
-        ]
         coverage["detail"] = {
             "scanned_elements": 1,
             "total_elements": 1,
@@ -1414,6 +1755,10 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "coverage": coverage,
             "unreadable_value_count": unreadable_values,
             "complete": not truncated and unreadable_values == 0,
+            "scan_backend": (
+                "numpy_bulk" if (used_bulk_buffer and _np is not None)
+                else ("array_bulk" if used_bulk_buffer else "element_iter")
+            ),
         }
 
     def _geometry_summary(self, node, include_numeric_check=True, max_elements=10000):
@@ -1489,7 +1834,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         summary = self._geometry_summary(
             node,
             include_numeric_check=include_numeric_check,
-            max_elements=min(max_elements, 100000),
+            max_elements=min(max_elements, 10_000_000),
         )
         summary["cook"] = diagnostics
         return summary
@@ -1510,6 +1855,12 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             "require_geometry",
             "no_invalid_numbers",
             "bounds_nonzero",
+            "min_nonzero_axes",
+            "require_normals",
+            "unit_normals",
+            "require_uvs",
+            "uv_nonzero_bounds",
+            "no_degenerate_primitives",
             "min_points",
             "max_points",
             "min_primitives",
@@ -1545,7 +1896,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             geometry = self._geometry_summary(
                 node,
                 include_numeric_check=True,
-                max_elements=min(max_elements, 100000),
+                max_elements=min(max_elements, 10_000_000),
             )
         except Exception as exc:
             geometry_error = str(exc)
@@ -1616,6 +1967,105 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
                 expected = bool(expectations["bounds_nonzero"])
                 actual = not geometry["bounds"]["is_degenerate"]
                 assertions.append(self._assertion("bounds_nonzero", expected, actual, actual == expected))
+
+            if "min_nonzero_axes" in expectations:
+                expected = int(expectations["min_nonzero_axes"])
+                size = geometry["bounds"].get("size") or []
+                actual = sum(1 for c in size if float(c) > 0.0)
+                assertions.append(self._assertion("min_nonzero_axes", expected, actual, actual >= expected))
+
+            if "require_normals" in expectations:
+                expected = bool(expectations["require_normals"])
+                has_n = any("N" in attributes[s] for s in ("point", "vertex", "primitive"))
+                assertions.append(self._assertion("require_normals", expected, has_n, has_n == expected))
+
+            if "require_uvs" in expectations:
+                expected = bool(expectations["require_uvs"])
+                has_uv = any("uv" in attributes[s] for s in ("point", "vertex", "primitive"))
+                assertions.append(self._assertion("require_uvs", expected, has_uv, has_uv == expected))
+
+            geo_obj = None
+            if any(k in expectations for k in ("unit_normals", "uv_nonzero_bounds", "no_degenerate_primitives")):
+                try:
+                    geo_obj = self._geometry_node(node).geometry()
+                except Exception:
+                    geo_obj = None
+
+            if "unit_normals" in expectations:
+                expected = bool(expectations["unit_normals"])
+                if geo_obj is None:
+                    assertions.append(self._assertion("unit_normals", expected, "unavailable", None))
+                else:
+                    n_scope = "point" if "N" in attributes["point"] else ("vertex" if "N" in attributes["vertex"] else None)
+                    if n_scope is None:
+                        assertions.append(self._assertion("unit_normals", expected, "missing_N", False if expected else True))
+                    else:
+                        bad_n = 0
+                        checked_n = 0
+                        for idx, elem in enumerate(self._geometry_iter(geo_obj, n_scope)):
+                            if idx >= max_elements:
+                                break
+                            vec = elem.attribValue("N")
+                            mag = math.sqrt(sum(float(v) * float(v) for v in vec))
+                            checked_n += 1
+                            if abs(mag - 1.0) > 0.02:
+                                bad_n += 1
+                        ok = (bad_n == 0 and checked_n > 0)
+                        assertions.append(self._assertion(
+                            "unit_normals", expected, {"checked": checked_n, "non_unit": bad_n}, ok == expected
+                        ))
+
+            if "uv_nonzero_bounds" in expectations:
+                expected = bool(expectations["uv_nonzero_bounds"])
+                if geo_obj is None:
+                    assertions.append(self._assertion("uv_nonzero_bounds", expected, "unavailable", None))
+                else:
+                    uv_scope = "vertex" if "uv" in attributes["vertex"] else ("point" if "uv" in attributes["point"] else None)
+                    if uv_scope is None:
+                        assertions.append(self._assertion("uv_nonzero_bounds", expected, "missing_uv", False if expected else True))
+                    else:
+                        umin, umax = float("inf"), float("-inf")
+                        vmin, vmax = float("inf"), float("-inf")
+                        for idx, elem in enumerate(self._geometry_iter(geo_obj, uv_scope)):
+                            if idx >= max_elements:
+                                break
+                            uv = elem.attribValue("uv")
+                            if len(uv) >= 2:
+                                u, v = float(uv[0]), float(uv[1])
+                                umin, umax = min(umin, u), max(umax, u)
+                                vmin, vmax = min(vmin, v), max(vmax, v)
+                        nonzero = (umax > umin) and (vmax > vmin)
+                        assertions.append(self._assertion(
+                            "uv_nonzero_bounds", expected, {"u_span": umax - umin if umax >= umin else 0.0, "v_span": vmax - vmin if vmax >= vmin else 0.0},
+                            nonzero == expected,
+                        ))
+
+            if "no_degenerate_primitives" in expectations:
+                expected = bool(expectations["no_degenerate_primitives"])
+                if geo_obj is None:
+                    assertions.append(self._assertion("no_degenerate_primitives", expected, "unavailable", None))
+                else:
+                    degen = 0
+                    checked_p = 0
+                    for idx, prim in enumerate(self._geometry_iter(geo_obj, "primitive")):
+                        if idx >= max_elements:
+                            break
+                        checked_p += 1
+                        verts = list(prim.vertices()) if hasattr(prim, "vertices") else []
+                        if len(verts) < 3:
+                            degen += 1
+                            continue
+                        if callable(getattr(prim, "area", None)):
+                            try:
+                                if float(prim.area()) <= 1e-10:
+                                    degen += 1
+                            except Exception:
+                                pass
+                    ok = (degen == 0)
+                    assertions.append(self._assertion(
+                        "no_degenerate_primitives", expected, {"checked": checked_p, "degenerate": degen},
+                        ok == expected,
+                    ))
 
             collection_checks = {
                 "required_point_attributes": ("point", attributes["point"]),
@@ -1734,8 +2184,16 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         scene_info["nodes"] = top_nodes
         return scene_info
 
+    def get_hardware_profile(self, refresh=False):
+        """Return detected CPU, RAM, GPU, Houdini binary paths, and worker budgets."""
+        return detect_hardware_profile(hou_module=hou, refresh=bool(refresh))
+
+    def search_houdini_docs(self, query, domain="all", limit=8):
+        """Search curated H21/H22 idioms, live hou docstrings, and local help ZIPs."""
+        return _search_houdini_docs(query, domain=domain, limit=limit, hou_module=hou)
+
     def get_session_capabilities(self):
-        """Return runtime facts and bridge operations available in this session."""
+        """Return runtime facts and dynamically registered bridge operations."""
         try:
             houdini_version = list(hou.applicationVersion())
         except Exception:
@@ -1745,35 +2203,47 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         except Exception:
             qt_version = None
         render_types = []
-        for name in ("opengl", "flipbook"):
+        for name in ("opengl", "flipbook", "karma", "ifd"):
             try:
                 self._resolve_node_type(name, "Driver")
                 render_types.append(name)
             except Exception:
                 continue
+        hw = {}
+        try:
+            profile = detect_hardware_profile(hou_module=hou)
+            hw = {
+                "logical_cores": (profile.get("cpu") or {}).get("logical_cores"),
+                "total_ram_mb": (profile.get("memory") or {}).get("total_ram_mb"),
+                "gpu_count": len(profile.get("gpus") or ()),
+                "recommended_karma_engine": (profile.get("budget_gui_active") or {}).get("recommended_karma_engine"),
+                "recommended_hython_workers": (profile.get("budget_gui_active") or {}).get("recommended_hython_workers"),
+            }
+        except Exception:
+            hw = {}
         return {
             "houdini_version": houdini_version,
             "python_version": sys.version.split()[0],
             "qt_version": qt_version,
             "extension_version": list(EXTENSION_VERSION),
-            "protocol_version": 2,
-            "session_id": self._graph_session(),
-            "patch_scope": "direct_children",
-            "patch_recovery": "supported_graph_state_only",
-            "operations": sorted([
-                "get_scene_info", "get_current_context", "get_selection", "get_network",
-                "create_node", "modify_node", "delete_node", "get_node_info",
-                "set_parameters", "connect_nodes", "layout_children", "layout_graph",
-                "set_flags", "execute_code", "set_material", "list_node_types",
-                "get_node_type_schema", "list_parameters", "list_hdas",
-                "get_cook_diagnostics", "get_geometry_summary", "validate_node",
-                "get_session_capabilities", "get_graph_revision", "apply_graph_patch",
-                "get_patch_status", "get_operation_status", "start_job", "get_job_status",
-                "get_job_result", "cancel_job", "list_jobs",
-            ]),
+            "protocol_version": PROTOCOL_VERSION,
+            "session_id": self._session_id,
+            "graph_session_token": self._graph_session(),
+            "session_kind": self._session_kind,
+            "patch_scope": "direct_children_or_nested",
+            "patch_recovery": "journaled_with_delete_and_rich_parms",
+            "operations": sorted(self._command_handlers()),
             "render_operator_presence": render_types,
             "render_support_verified": False,
-            "hda_operations": ["inspect_hda", "create_hda_from_subnet"],
+            "hda_operations": [
+                "inspect_hda",
+                "create_hda_from_subnet",
+                "configure_hda_interface",
+                "update_hda_definition",
+                "audit_hda_portability",
+            ],
+            "async_subprocess_jobs": sorted(self._async_subprocess_operations()),
+            "hardware_summary": hw,
         }
 
     def create_node(self, node_type, parent_path="/obj", name=None, position=None, parameters=None):
@@ -2901,7 +3371,7 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             )
         return channels
 
-    def handle_render_solaris_preview(
+    def _prepare_solaris_preview(
         self,
         lop_path,
         camera_path=None,
@@ -2915,15 +3385,16 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
         keep_file=False,
         timeout_s=180.0,
     ):
-        """Synchronously render a Solaris/Karma preview of an isolated LOP branch,
-        safely preserving Manual update mode, and return the PNG directly as base64.
-        """
+        """Main-thread step: cook stage, resolve camera/settings, and export preview.usdc."""
         t0 = time.perf_counter()
         if int(width) < 16:
             raise ValueError("width must be at least 16 pixels")
         res_w = int(width)
         res_h = int(height) if height is not None else max(16, int(round(res_w * 9.0 / 16.0)))
-        eng = (engine or "cpu").strip().lower()
+        eng = (engine or "auto").strip().lower()
+        if eng == "auto":
+            profile = detect_hardware_profile(hou_module=hou)
+            eng = (profile.get("budget_gui_active") or {}).get("recommended_karma_engine", "cpu")
         renderer_delegate = "BRAY_HdKarmaXPU" if eng in {"xpu", "gpu"} else "BRAY_HdKarma"
 
         stage_node, _ = self._resolve_solaris_stage_node(lop_path)
@@ -2956,44 +3427,80 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             if mode is not None and self._safe_call(hou, "updateModeSetting") != mode:
                 hou.setUpdateMode(mode)
 
+        frame_val = int(round(hou.frame())) if callable(getattr(hou, "frame", None)) else 1
+        return {
+            "t0": t0,
+            "lop_path": stage_node.path(),
+            "camera": cam_prim,
+            "eng": eng,
+            "renderer_delegate": renderer_delegate,
+            "res_w": res_w,
+            "res_h": res_h,
+            "samples": int(samples),
+            "render_var": render_var,
+            "summary": summary,
+            "tmp_dir": tmp_dir,
+            "tmp_usd": tmp_usd,
+            "output_path": output_path,
+            "keep_file": bool(keep_file),
+            "timeout_s": float(timeout_s),
+            "frame": frame_val,
+        }
+
+    def _execute_prepared_solaris_preview(self, prepared, job_id=None, cancel_event=None):
+        """Off-thread step: invoke husk and hoiiotool cleanly with process cancellation."""
+        tmp_dir = prepared["tmp_dir"]
+        tmp_usd = prepared["tmp_usd"]
+        render_var = prepared["render_var"]
         want_aov = bool(render_var and render_var.strip().lower() not in {"beauty", "c", "rgba"})
+        output_path = prepared["output_path"]
         final_png = output_path or os.path.join(tmp_dir, "preview.png")
         os.makedirs(os.path.dirname(os.path.abspath(final_png)), exist_ok=True)
         husk_out = os.path.join(tmp_dir, "preview.exr") if want_aov else final_png
+        summary = prepared["summary"]
+        renderer_delegate = prepared["renderer_delegate"]
 
         try:
             husk = self._find_houdini_bin("husk")
             cmd = [
                 husk,
                 "--renderer", renderer_delegate,
-                "--pixel-samples", str(int(samples)),
+                "--pixel-samples", str(prepared["samples"]),
                 "--disable-motionblur",
-                "--res", str(res_w), str(res_h),
-                "--frame", str(int(round(hou.frame()))),
+                "--res", str(prepared["res_w"]), str(prepared["res_h"]),
+                "--frame", str(prepared["frame"]),
                 "--frame-count", "1",
-                "--camera", cam_prim,
+                "--camera", prepared["camera"],
                 "--output", husk_out.replace("\\", "/"),
             ]
-            if summary["render_settings"]:
+            if summary.get("render_settings"):
                 cmd += ["--settings", summary["render_settings"][0]]
             cmd.append(tmp_usd.replace("\\", "/"))
-            proc = subprocess.run(
+
+            rc, stdout, stderr, cancelled = self.bg_runner.run_subprocess(
                 cmd,
-                capture_output=True,
-                text=True,
-                timeout=float(timeout_s),
+                job_id=job_id,
+                cancel_event=cancel_event,
+                timeout=prepared["timeout_s"],
             )
-            if proc.returncode != 0 or not os.path.isfile(husk_out):
+            if cancelled:
+                return failure(
+                    "job_cancelled",
+                    "Solaris Karma preview render was cancelled.",
+                    origin="houdini.render_solaris_preview",
+                    retryable=False,
+                )
+            if rc != 0 or not os.path.isfile(husk_out):
                 return failure(
                     "solaris_render_failed",
-                    f"Karma husk exited with code {proc.returncode}.",
+                    f"Karma husk exited with code {rc}.",
                     origin="houdini.render_solaris_preview",
                     details={
-                        "lop_path": stage_node.path(),
-                        "camera": cam_prim,
+                        "lop_path": prepared["lop_path"],
+                        "camera": prepared["camera"],
                         "renderer": renderer_delegate,
-                        "stderr_tail": (proc.stderr or "")[-800:],
-                        "stdout_tail": (proc.stdout or "")[-400:],
+                        "stderr_tail": (stderr or "")[-800:],
+                        "stdout_tail": (stdout or "")[-400:],
                     },
                     suggestion="Check camera_path, material bindings, and Solaris stage warnings with inspect_solaris_stage.",
                 )
@@ -3002,26 +3509,260 @@ class HoudiniMCPServer(GraphPatchMixin, HdaInspectionMixin):
             if want_aov:
                 exr_channels = self._extract_exr_aov_to_png(husk_out, render_var.strip(), final_png)
 
-            cleanup_png = (output_path is None) and (not keep_file)
+            cleanup_png = (output_path is None) and (not prepared["keep_file"])
             result = self._process_rendered_image(final_png, camera_path=None, cleanup=cleanup_png)
             if result.get("status") == "error":
                 return result
             result.update({
-                "lop_path": stage_node.path(),
-                "camera": cam_prim,
-                "engine": eng,
+                "lop_path": prepared["lop_path"],
+                "camera": prepared["camera"],
+                "engine": prepared["eng"],
                 "renderer": renderer_delegate,
-                "samples": int(samples),
-                "resolution": [res_w, res_h],
+                "samples": prepared["samples"],
+                "resolution": [prepared["res_w"], prepared["res_h"]],
                 "render_var": render_var or "Beauty",
-                "available_render_vars": [rv["name"] for rv in summary["render_vars"]],
-                "elapsed_s": round(time.perf_counter() - t0, 2),
+                "available_render_vars": [rv["name"] for rv in summary.get("render_vars", [])],
+                "elapsed_s": round(time.perf_counter() - prepared["t0"], 2),
             })
             if exr_channels is not None:
                 result["exr_channels"] = exr_channels
             return result
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def handle_render_solaris_preview(
+        self,
+        lop_path,
+        camera_path=None,
+        width=768,
+        height=None,
+        samples=20,
+        engine="cpu",
+        render_var=None,
+        recook_lops=None,
+        output_path=None,
+        keep_file=False,
+        timeout_s=180.0,
+    ):
+        """Synchronously render a Solaris/Karma preview (preserving Manual update mode)."""
+        prepared = self._prepare_solaris_preview(
+            lop_path=lop_path,
+            camera_path=camera_path,
+            width=width,
+            height=height,
+            samples=samples,
+            engine=engine,
+            render_var=render_var,
+            recook_lops=recook_lops,
+            output_path=output_path,
+            keep_file=keep_file,
+            timeout_s=timeout_s,
+        )
+        return self._execute_prepared_solaris_preview(prepared)
+
+    def handle_render_turntable(
+        self,
+        views=6,
+        elevation=-20.0,
+        render_path=None,
+        render_engine="opengl",
+        karma_engine="auto",
+        target_paths=None,
+        resolution=None,
+        image_format="png",
+    ):
+        """Render a multi-angle turntable and optionally compose a contact sheet."""
+        if not render_path:
+            render_path = tempfile.gettempdir()
+        res = tuple(int(v) for v in resolution) if resolution else (512, 512)
+        items = render_turntable(
+            views=views,
+            elevation=elevation,
+            render_path=render_path,
+            render_engine=render_engine,
+            karma_engine=karma_engine,
+            target_paths=target_paths,
+            resolution=res,
+            image_format=image_format,
+        )
+        if not items:
+            return failure(
+                "turntable_empty",
+                "No renderable geometry was found for turntable capture.",
+                origin="houdini.render_turntable",
+            )
+        results = []
+        for item in items:
+            processed = self._process_rendered_image(item["filepath"], item["camera_path"], view_name=f"yaw_{int(round(item['yaw']))}")
+            processed["yaw"] = item["yaw"]
+            results.append(processed)
+        return {"status": "success", "views": results, "view_count": len(results)}
+
+    def compare_renders(
+        self,
+        image_a_path,
+        image_b_path,
+        diff_output_path=None,
+        threshold=0.05,
+        include_base64=True,
+    ):
+        """Compare two rendered images and return metrics + diff heatmap PNG."""
+        return _compare_images(
+            image_a_path,
+            image_b_path,
+            diff_output_path=diff_output_path,
+            threshold=float(threshold),
+            include_base64=bool(include_base64),
+        )
+
+    def compose_contact_sheet(
+        self,
+        image_entries,
+        columns=2,
+        tile_width=384,
+        tile_height=384,
+        output_path=None,
+        include_base64=True,
+    ):
+        """Composite multiple images or variant thumbnails into one labeled PNG."""
+        return _compose_contact_sheet(
+            image_entries,
+            columns=int(columns),
+            tile_width=int(tile_width),
+            tile_height=int(tile_height),
+            output_path=output_path,
+            include_base64=bool(include_base64),
+        )
+
+    def navigate_ui(
+        self,
+        network_path=None,
+        select_paths=None,
+        frame_target=None,
+        shading_mode=None,
+    ):
+        """Focus the Houdini UI (Network Editor, selection, Scene Viewer framing)."""
+        actions = []
+        if not getattr(hou, "isUIAvailable", lambda: False)():
+            return {
+                "ui_available": False,
+                "actions": [],
+                "message": "Interactive Houdini UI is unavailable in this headless session.",
+            }
+        if network_path:
+            net_node = hou.node(network_path)
+            if net_node is None:
+                raise ValueError(f"Network path not found: {network_path}")
+            net_type = getattr(getattr(hou, "paneTabType", None), "NetworkEditor", None)
+            if net_type is not None:
+                for pane in hou.ui.paneTabs():
+                    if pane.type() == net_type:
+                        pane.setPwd(net_node)
+                        actions.append(f"network_editor:{net_node.path()}")
+                        break
+        if select_paths is not None:
+            hou.clearAllSelected()
+            selected = []
+            for p in select_paths:
+                node = hou.node(p)
+                if node is None:
+                    raise ValueError(f"Selection target not found: {p}")
+                node.setSelected(True)
+                selected.append(node.path())
+            actions.append(f"selected:{len(selected)}")
+        if frame_target is not None:
+            viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+            if viewer is not None:
+                vp = viewer.curViewport()
+                if vp is not None:
+                    vp.frameSelected() if select_paths else vp.frameAll()
+                    actions.append("framed_viewport")
+        if shading_mode:
+            viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+            if viewer is not None:
+                vp = viewer.curViewport()
+                if vp is not None and hasattr(hou, "glShadingType"):
+                    mode_obj = getattr(hou.glShadingType, shading_mode, None)
+                    if mode_obj is not None:
+                        vp.settings().setShadedMode(mode_obj)
+                        actions.append(f"shading:{shading_mode}")
+        return {"ui_available": True, "actions": actions}
+
+    def manage_scene(
+        self,
+        action="info",
+        filepath=None,
+        ignore_unsaved=False,
+        output_subdir=None,
+    ):
+        """Manage HIP file info, safe save, incremental ``_v###`` versioning, load, and output folders."""
+        act = str(action or "info").strip().lower()
+        hip_file = hou.hipFile
+        current_path = str(hip_file.name() or "")
+        if act == "info":
+            return {
+                "action": "info",
+                "filepath": current_path,
+                "name": os.path.basename(current_path) if current_path else "Untitled",
+                "has_unsaved_changes": bool(self._safe_call(hip_file, "hasUnsavedChanges", False)),
+                "frame": self._safe_call(hou, "frame"),
+                "fps": self._safe_call(hou, "fps"),
+            }
+        if act == "save":
+            target = filepath or current_path
+            if not target:
+                raise ValueError("Specify filepath for saving an untitled HIP scene")
+            hip_file.save(file_name=target)
+            self._register_in_registry()
+            return {"action": "save", "filepath": target, "saved": True}
+        if act == "save_incremental":
+            if not current_path or current_path.lower() == "untitled.hip":
+                raise ValueError("Cannot incrementally version an untitled HIP; use action='save' with filepath first")
+            directory, filename = os.path.split(current_path)
+            stem, ext = os.path.splitext(filename)
+            ext = ext or ".hip"
+            match = re.match(r"^(.*?)_v(\d+)$", stem)
+            base_stem = match.group(1) if match else stem
+            next_ver = (int(match.group(2)) + 1) if match else 1
+            while True:
+                candidate = os.path.join(directory, f"{base_stem}_v{next_ver:03d}{ext}")
+                if not os.path.exists(candidate):
+                    break
+                next_ver += 1
+            hip_file.save(file_name=candidate)
+            self._register_in_registry()
+            return {
+                "action": "save_incremental",
+                "previous_filepath": current_path,
+                "filepath": candidate,
+                "version": next_ver,
+                "saved": True,
+            }
+        if act == "load":
+            if not filepath:
+                raise ValueError("filepath is required for action='load'")
+            if not os.path.isfile(filepath):
+                raise FileNotFoundError(f"HIP file not found: {filepath}")
+            has_unsaved = bool(self._safe_call(hip_file, "hasUnsavedChanges", False))
+            if has_unsaved and not ignore_unsaved:
+                raise RuntimeError(
+                    "Current HIP has unsaved changes. Save first or pass ignore_unsaved=True."
+                )
+            hip_file.load(file_name=filepath, suppress_save_prompt=True, ignore_load_warnings=True)
+            self._register_in_registry()
+            return {"action": "load", "filepath": filepath, "loaded": True}
+        if act == "allocate_output_dir":
+            base_dir = os.path.dirname(current_path) if (current_path and os.path.isabs(current_path)) else tempfile.gettempdir()
+            raw_sub = str(output_subdir or "houdinilens_out")
+            sub = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw_sub).strip("_") or "houdinilens_out"
+            run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+            out_dir = os.path.join(base_dir, "houdinilens_outputs", sub, run_id)
+            os.makedirs(out_dir, exist_ok=True)
+            return {"action": "allocate_output_dir", "output_dir": out_dir, "run_id": run_id}
+        raise ValueError(
+            f"Unsupported manage_scene action '{action}'. "
+            "Expected one of: info, save, save_incremental, load, allocate_output_dir."
+        )
 
     def capture_viewport_screenshot(
         self,

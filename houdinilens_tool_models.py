@@ -1,6 +1,6 @@
-"""Client-visible schemas for the deliberately small graph patch language."""
+"""Client-visible Pydantic schemas for the HoudiniLens v2.0 graph patch language."""
 
-from typing import Annotated, Any, Dict, List, Literal, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,14 +14,46 @@ class CreateOperation(PatchOperation):
     alias: str = Field(description="Local alias referenced by later operations as @alias.")
     node_type: str = Field(description="Exact installed node type from discovery.")
     name: str
+    parent: Optional[str] = Field(
+        default=None,
+        description="Optional parent @alias created earlier in this patch, or nested child path when allow_nested=True.",
+    )
     parameters: Dict[str, Any] = Field(default_factory=dict)
-    position: List[float] | None = Field(default=None, min_length=2, max_length=2)
+    position: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    color: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
 
 
 class SetParametersOperation(PatchOperation):
     op: Literal["set_parameters"]
-    target: str = Field(description="Direct child path within the scope, or @alias.")
+    target: str = Field(description="Child path within scope, or @alias.")
     values: Dict[str, Any] = Field(description="Scalar parameter names or tuple names with component lists.")
+
+
+class SetExpressionOperation(PatchOperation):
+    op: Literal["set_expression"]
+    target: str
+    parameter: str
+    expression: str
+    language: Literal["hscript", "python"] = "hscript"
+
+
+class SetRampOperation(PatchOperation):
+    op: Literal["set_ramp"]
+    target: str
+    parameter: str
+    is_color: bool = False
+    keys: List[float] = Field(min_length=1)
+    values: List[Any] = Field(min_length=1)
+    basis: str = "Linear"
+
+
+class SetMultiparmOperation(PatchOperation):
+    op: Literal["set_multiparm"]
+    target: str
+    parameter: str
+    instances: List[Dict[str, Any]] = Field(
+        description="List of dicts mapping instance parm templates (use '#' for 1-based index) to values."
+    )
 
 
 class ConnectOperation(PatchOperation):
@@ -38,10 +70,30 @@ class DisconnectOperation(PatchOperation):
     input_index: int = Field(default=0, ge=0)
 
 
+class ConnectNamedOperation(PatchOperation):
+    op: Literal["connect_named"]
+    source: str
+    target: str
+    input_name: str
+    output_name: Optional[str] = None
+    output_index: int = Field(default=0, ge=0)
+
+
+class DisconnectNamedOperation(PatchOperation):
+    op: Literal["disconnect_named"]
+    target: str
+    input_name: str
+
+
 class RenameOperation(PatchOperation):
     op: Literal["rename"]
     target: str
     name: str
+
+
+class DeleteOperation(PatchOperation):
+    op: Literal["delete"]
+    target: str
 
 
 class SetFlagsOperation(PatchOperation):
@@ -62,10 +114,48 @@ class SetPositionOperation(PatchOperation):
     position: List[float] = Field(min_length=2, max_length=2)
 
 
+class SetColorOperation(PatchOperation):
+    op: Literal["set_color"]
+    target: str
+    color: List[float] = Field(min_length=3, max_length=3)
+
+
+class CreateNetworkBoxOperation(PatchOperation):
+    op: Literal["create_network_box"]
+    name: Optional[str] = None
+    comment: str = ""
+    nodes: List[str] = Field(default_factory=list)
+    color: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
+
+
+class CreateStickyNoteOperation(PatchOperation):
+    op: Literal["create_sticky_note"]
+    name: Optional[str] = None
+    text: str
+    position: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    size: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    color: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
+
+
 GraphOperation = Annotated[
     Union[
-        CreateOperation, SetParametersOperation, ConnectOperation,
-        DisconnectOperation, RenameOperation, SetFlagsOperation, SetCommentOperation, SetPositionOperation,
+        CreateOperation,
+        SetParametersOperation,
+        SetExpressionOperation,
+        SetRampOperation,
+        SetMultiparmOperation,
+        ConnectOperation,
+        DisconnectOperation,
+        ConnectNamedOperation,
+        DisconnectNamedOperation,
+        RenameOperation,
+        DeleteOperation,
+        SetFlagsOperation,
+        SetCommentOperation,
+        SetPositionOperation,
+        SetColorOperation,
+        CreateNetworkBoxOperation,
+        CreateStickyNoteOperation,
     ],
     Field(discriminator="op"),
 ]

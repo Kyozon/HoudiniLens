@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Command-line management utility for HoudiniLens v2.0.
+
+Commands:
+  doctor           Probe hardware, Houdini binaries, Python/MCP env, and port availability.
+  install-package  Install (or uninstall) a zero-clobber Houdini packages/HoudiniLens.json.
+  generate-config  Emit MCP client config for Claude, Cursor, Codex, VS Code, Gemini, or Antigravity.
+  sessions         List or prune registered live Houdini sessions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import socket
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    from .houdinilens_hardware import detect_hardware_profile
+    from .houdinilens_sessions import SessionRegistry, get_runtime_dir
+except ImportError:
+    from houdinilens_hardware import detect_hardware_profile
+    from houdinilens_sessions import SessionRegistry, get_runtime_dir
+
+REPO_ROOT = Path(__file__).resolve().parent
+
+
+def _default_houdini_pref_dir(version: str = "22.0") -> Path:
+    env_dir = os.getenv("HOUDINI_USER_PREF_DIR")
+    if env_dir:
+        return Path(env_dir)
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        return Path.home() / "Library" / "Preferences" / "houdini" / version
+    if sys_name == "windows":
+        return Path.home() / "Documents" / f"houdini{version}"
+    return Path.home() / f"houdini{version}"
+
+
+def _check_port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def build_doctor_report(port: int = 9877) -> Dict[str, Any]:
+    hw = detect_hardware_profile(refresh=True)
+    registry = SessionRegistry()
+    sessions = registry.list_sessions(prune_dead=True, probe_live=False)
+    listener_active = _check_port_open("127.0.0.1", port)
+    status_active = _check_port_open("127.0.0.1", port + 1)
+    mcp_installed = False
+    try:
+        import mcp  # noqa: F401
+        mcp_installed = True
+    except ImportError:
+        mcp_installed = False
+    return {
+        "houdinilens_version": "2.0.0",
+        "repo_root": str(REPO_ROOT),
+        "python": sys.version.split()[0],
+        "mcp_package_installed": mcp_installed,
+        "runtime_dir": str(get_runtime_dir()),
+        "port": port,
+        "command_port_listening": listener_active,
+        "status_port_listening": status_active,
+        "registered_sessions": sessions,
+        "hardware": hw,
+    }
+
+
+def build_package_manifest(
+    *,
+    autostart: bool = True,
+    port: int = 9877,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    root = Path(repo_root or REPO_ROOT).resolve()
+    package_dir = root / "houdini_package"
+    return {
+        "enable": True,
+        "env": [
+            {"HOUDINILENS_ROOT": str(root)},
+            {"HOUDINILENS_AUTOSTART": "1" if autostart else "0"},
+            {"HOUDINILENS_PORT": str(int(port))},
+            {"HOUDINI_PATH": {"value": str(package_dir), "method": "append"}},
+            {"PYTHONPATH": {"value": str(root.parent), "method": "append"}},
+        ],
+    }
+
+
+def install_package(
+    *,
+    autostart: bool = True,
+    houdini_version: str = "22.0",
+    pref_dir: Optional[str] = None,
+    port: int = 9877,
+    dry_run: bool = False,
+    uninstall: bool = False,
+) -> Dict[str, Any]:
+    base_dir = Path(pref_dir) if pref_dir else _default_houdini_pref_dir(houdini_version)
+    packages_dir = base_dir / "packages"
+    target = packages_dir / "HoudiniLens.json"
+
+    if uninstall:
+        if target.exists() and not dry_run:
+            target.unlink()
+        return {
+            "action": "uninstall",
+            "target": str(target),
+            "existed": target.exists() if dry_run else True,
+            "dry_run": dry_run,
+        }
+
+    manifest = build_package_manifest(autostart=autostart, port=port)
+    if not dry_run:
+        packages_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    return {
+        "action": "install",
+        "target": str(target),
+        "autostart": autostart,
+        "port": port,
+        "dry_run": dry_run,
+        "manifest": manifest,
+    }
+
+
+def generate_client_config(
+    client: str,
+    *,
+    tool_mode: str = "full",
+    port: int = 9877,
+    repo_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    root = str(Path(repo_root or REPO_ROOT).resolve())
+    client_key = client.strip().lower()
+    env_block = {
+        "HOUDINILENS_PORT": str(int(port)),
+        "HOUDINILENS_TOOL_MODE": tool_mode,
+    }
+    entry = {
+        "command": "uv",
+        "args": ["--directory", root, "run", "python", "houdini_mcp_server.py"],
+        "env": env_block,
+    }
+    if client_key in {"claude-code", "claude-desktop", "cursor", "gemini", "antigravity"}:
+        return {"format": "json", "config": {"mcpServers": {"houdinilens": entry}}}
+    if client_key == "vscode":
+        return {"format": "json", "config": {"servers": {"houdinilens": {"type": "stdio", **entry}}}}
+    if client_key == "codex":
+        args_toml = ", ".join(json.dumps(a) for a in entry["args"])
+        toml = (
+            "[mcp_servers.houdinilens]\n"
+            f'command = "uv"\n'
+            f"args = [{args_toml}]\n\n"
+            "[mcp_servers.houdinilens.env]\n"
+            f'HOUDINILENS_PORT = "{int(port)}"\n'
+            f'HOUDINILENS_TOOL_MODE = "{tool_mode}"\n'
+        )
+        return {"format": "toml", "config": toml}
+    raise ValueError(
+        f"Unsupported client '{client}'. Choose one of: "
+        "claude-code, claude-desktop, cursor, codex, vscode, gemini, antigravity."
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="houdinilens",
+        description="HoudiniLens v2.0 management CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Check hardware, Houdini binaries, and port status.")
+    p_doc.add_argument("--json", action="store_true", dest="as_json")
+    p_doc.add_argument("--port", type=int, default=int(os.getenv("HOUDINILENS_PORT", "9877")))
+
+    p_inst = sub.add_parser("install-package", help="Install zero-clobber Houdini package manifest.")
+    p_inst.add_argument("--autostart", action="store_true", default=False)
+    p_inst.add_argument("--houdini-version", default="22.0")
+    p_inst.add_argument("--pref-dir", default=None)
+    p_inst.add_argument("--port", type=int, default=9877)
+    p_inst.add_argument("--dry-run", action="store_true")
+    p_inst.add_argument("--uninstall", action="store_true")
+
+    p_cfg = sub.add_parser("generate-config", help="Generate MCP client configuration snippet.")
+    p_cfg.add_argument(
+        "--client",
+        required=True,
+        choices=["claude-code", "claude-desktop", "cursor", "codex", "vscode", "gemini", "antigravity"],
+    )
+    p_cfg.add_argument("--tool-mode", default="full", choices=["full", "compact", "tool_search"])
+    p_cfg.add_argument("--port", type=int, default=9877)
+    p_cfg.add_argument("--write", default=None, help="Optional file path to write the config.")
+
+    p_sess = sub.add_parser("sessions", help="List or prune registered Houdini sessions.")
+    p_sess.add_argument("--list", action="store_true", dest="do_list")
+    p_sess.add_argument("--prune", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "doctor":
+        report = build_doctor_report(port=args.port)
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            hw = report["hardware"]
+            cpu = hw["cpu"]
+            mem = hw["memory"]
+            budget = hw["budget_gui_active"]
+            print(f"HoudiniLens v{report['houdinilens_version']} ({report['repo_root']})")
+            print(f"  Python: {report['python']} | MCP installed: {report['mcp_package_installed']}")
+            print(f"  CPU: {cpu['logical_cores']} logical / {cpu['physical_cores']} physical ({cpu['architecture']})")
+            print(f"  RAM: {mem['total_ram_mb']} MB total / {mem['available_ram_mb']} MB available")
+            print(f"  GPUs: {len(hw['gpus'])} detected | Karma recommendation: {budget['recommended_karma_engine']}")
+            print(f"  Recommended hython workers (GUI active): {budget['recommended_hython_workers']} ({budget['recommended_threads_per_worker']} threads each)")
+            print(f"  Ports: {args.port} listening={report['command_port_listening']} | {args.port + 1} listening={report['status_port_listening']}")
+            print(f"  Registered sessions: {len(report['registered_sessions'])}")
+        return 0
+
+    if args.command == "install-package":
+        res = install_package(
+            autostart=args.autostart,
+            houdini_version=args.houdini_version,
+            pref_dir=args.pref_dir,
+            port=args.port,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "generate-config":
+        generated = generate_client_config(
+            args.client,
+            tool_mode=args.tool_mode,
+            port=args.port,
+        )
+        text = (
+            json.dumps(generated["config"], indent=2) + "\n"
+            if generated["format"] == "json"
+            else str(generated["config"])
+        )
+        if args.write:
+            out_path = Path(args.write)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text, encoding="utf-8")
+            print(f"Wrote {args.client} config to {out_path}")
+        else:
+            print(text, end="")
+        return 0
+
+    if args.command == "sessions":
+        registry = SessionRegistry()
+        sessions = registry.list_sessions(prune_dead=True, probe_live=False)
+        print(json.dumps({"session_count": len(sessions), "sessions": sessions}, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,7 +1,7 @@
 [project]
 name = "houdinilens"
-version = "1.1.0"
-description = "MCP bridge for inspecting, editing, validating, and reviewing live SideFX Houdini sessions"
+version = "2.0.0"
+description = "Dual-engine MCP interface for inspecting, editing, profiling, validating, and visually reviewing live SideFX Houdini sessions"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -10,3 +10,6 @@ dependencies = [
     "requests>=2.32.0",
     "pydantic>=2.0",
 ]
+
+[project.scripts]
+houdinilens = "houdinilens_cli:main"

@@ -22,6 +22,7 @@ else:
     print(f"Warning: Virtual environment site-packages not found at {venv_site_packages}", file=sys.stderr)
 
 
+import inspect
 import json
 import socket
 import logging
@@ -31,15 +32,24 @@ import time
 import threading
 import uuid
 from dataclasses import dataclass
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from contextlib import asynccontextmanager
 from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.utilities.types import Image
 from mcp.types import TextContent
 import asyncio
-from houdinilens_contracts import failure, normalize_response
+from houdinilens_contracts import failure, normalize_response, success
 from houdinilens_tool_models import GraphOperation
 from houdinilens_transport import JsonStreamDecoder, encode_frame
+from houdinilens_hardware import detect_hardware_profile
+from houdinilens_sessions import SessionRegistry
+from houdinilens_workers import HythonWorkerPool
+from houdinilens_docs import list_doc_topics, search_houdini_docs as _local_search_docs
+from houdinilens_vision import (
+    compare_images as _local_compare_images,
+    compose_contact_sheet as _local_contact_sheet,
+)
 
 # --- OPUS Imports and Setup ---
 import requests
@@ -441,11 +451,15 @@ class HoudiniConnection:
 
     MUTATING_COMMANDS = frozenset({
         "create_node", "modify_node", "delete_node", "set_parameters",
-        "connect_nodes", "layout_children", "layout_graph", "set_flags",
+        "set_material_parameters", "connect_nodes", "connect_vop_named",
+        "layout_children", "layout_graph", "set_flags",
         "execute_code", "set_material", "import_opus_url",
         "render_single_view", "render_quad_view", "render_specific_camera",
-        "capture_viewport_screenshot", "start_job", "cancel_job",
+        "render_solaris_preview", "render_turntable", "capture_viewport_screenshot",
+        "start_job", "cancel_job",
         "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
+        "author_node_code", "configure_hda_interface", "update_hda_definition",
+        "navigate_ui", "manage_scene",
     })
 
     def connect(self) -> bool:
@@ -501,11 +515,7 @@ class HoudiniConnection:
 
         command = {"type": cmd_type, "params": params or {}, "request_id": request_id}
         try:
-            # A persistent stream has one response per request. Serialize use
-            # of the socket so concurrent MCP calls cannot steal each other's replies.
             with self._lock:
-                # Another queued caller may have disconnected after our initial
-                # connection check. Reconnect only before sending this request.
                 if not self.connect():
                     return failure("connection_failed", "Could not connect to Houdini.",
                                    origin="mcp.bridge.connection", retryable=True)
@@ -554,23 +564,65 @@ class HoudiniConnection:
             )
 
 
-# A global Houdini connection object
+# Global Houdini connection, session routing, and warm worker pool singletons.
 _houdini_connection: HoudiniConnection = None
 _job_status_connection: HoudiniConnection = None
+_session_registry: SessionRegistry = SessionRegistry()
+_selected_session: Optional[Dict[str, Any]] = None
+_worker_pool: Optional[HythonWorkerPool] = None
+
+
+def _get_worker_pool() -> HythonWorkerPool:
+    global _worker_pool
+    if _worker_pool is None:
+        _worker_pool = HythonWorkerPool(registry=_session_registry)
+    return _worker_pool
+
+
+def _reset_connections() -> None:
+    global _houdini_connection, _job_status_connection
+    if _houdini_connection is not None:
+        _houdini_connection.disconnect()
+        _houdini_connection = None
+    if _job_status_connection is not None:
+        _job_status_connection.disconnect()
+        _job_status_connection = None
+
+
+def _active_target() -> tuple[str, int, int]:
+    if _selected_session is not None:
+        host = str(_selected_session.get("host") or "localhost")
+        port = int(_selected_session.get("port") or 9877)
+        status_port = int(_selected_session.get("status_port") or (port + 1))
+        return host, port, status_port
+    if os.getenv("HOUDINILENS_PORT"):
+        port = int(os.getenv("HOUDINILENS_PORT", "9877"))
+        return os.getenv("HOUDINILENS_HOST", "localhost"), port, port + 1
+    try:
+        resolved = _session_registry.resolve_session(default_host="localhost", default_port=9877)
+        host = str(resolved.get("host") or "localhost")
+        port = int(resolved.get("port") or 9877)
+        status_port = int(resolved.get("status_port") or (port + 1))
+        return host, port, status_port
+    except Exception:
+        return "localhost", 9877, 9878
+
 
 def get_houdini_connection() -> HoudiniConnection:
     """Get or create a persistent HoudiniConnection object."""
     global _houdini_connection
+    host, port, _ = _active_target()
+    if _houdini_connection is not None and (_houdini_connection.host != host or _houdini_connection.port != port):
+        _houdini_connection.disconnect()
+        _houdini_connection = None
     if _houdini_connection is None:
-        logger.info("Creating new HoudiniConnection.")
-        port = int(os.getenv("HOUDINILENS_PORT", "9877"))
-        _houdini_connection = HoudiniConnection(host="localhost", port=port)
+        logger.info("Creating new HoudiniConnection to %s:%s.", host, port)
+        _houdini_connection = HoudiniConnection(host=host, port=port)
 
-    # Always try to connect, returns True if already connected or successful now
     if not _houdini_connection.connect():
-         port = _houdini_connection.port
-         _houdini_connection = None
-         raise ConnectionError(f"Could not connect to Houdini on localhost:{port}. Is the plugin running?")
+        target_port = _houdini_connection.port
+        _houdini_connection = None
+        raise ConnectionError(f"Could not connect to Houdini on {host}:{target_port}. Is the plugin running?")
 
     return _houdini_connection
 
@@ -578,58 +630,140 @@ def get_houdini_connection() -> HoudiniConnection:
 def get_job_status_connection() -> HoudiniConnection:
     """Use the side-channel listener so job polling works while Houdini's UI thread is busy."""
     global _job_status_connection
+    host, _, status_port = _active_target()
+    if _job_status_connection is not None and (_job_status_connection.host != host or _job_status_connection.port != status_port):
+        _job_status_connection.disconnect()
+        _job_status_connection = None
     if _job_status_connection is None:
-        main_port = int(os.getenv("HOUDINILENS_PORT", "9877"))
         _job_status_connection = HoudiniConnection(
-            host="localhost",
-            port=main_port + 1,
+            host=host,
+            port=status_port,
         )
     if not _job_status_connection.connect():
         port = _job_status_connection.port
         _job_status_connection = None
         raise ConnectionError(
-            f"Could not connect to the HoudiniLens job status channel on localhost:{port}."
+            f"Could not connect to the HoudiniLens job status channel on {host}:{port}."
         )
     return _job_status_connection
 
 
-# Now define the MCP server that Claude will talk to over stdio
+# Toolset Registry (UE 5.9 MCP pattern: categorized discovery + access hints).
+TOOLSET_DESCRIPTIONS: Dict[str, str] = {
+    "session": "Session capabilities, hardware profile, multi-session routing, and warm hython worker pool.",
+    "inspect": "Token-efficient tiered inspection, dependency tracing, scene audits, and local docs search.",
+    "graph": "Transactional graph patch kernel v2, legacy node edits, layout, flags, and undoable recovery.",
+    "code": "First-class VEX, OpenCL GPU, Python SOP, and APEX code authoring with line diagnostics.",
+    "hda": "Digital Asset inspection, packaging, parameter promotion, versioning, and portability audits.",
+    "solaris": "Solaris LOP USD stage inspection, MaterialX parameter/port edits, and Karma XPU previews.",
+    "vision": "Viewport capture, single/quad/turntable renders, diff heatmaps, and labeled contact sheets.",
+    "validation": "Cook diagnostics, vectorized geometry integrity checks, assertions, and performance profiling.",
+    "jobs": "Async job queue status, cancellation (including OS subprocess termination), and operation ledger.",
+    "scene_ui": "HIP save/incremental versioning, output allocation, and Houdini UI navigation.",
+    "escape": "Arbitrary Python execution inside Houdini (use typed tools first).",
+    "opus": "Optional external RapidAPI OPUS generative asset integration.",
+}
+
+
+class ToolsetRegistry:
+    """Catalog of registered HoudiniLens tools with toolset grouping and safety hints."""
+
+    def __init__(self):
+        self._entries: Dict[str, Dict[str, Any]] = {}
+
+    def register(
+        self,
+        name: str,
+        toolset: str,
+        access_mode: str = "read",
+        *,
+        destructive: bool = False,
+        idempotent: bool = False,
+    ) -> None:
+        self._entries[name] = {
+            "name": name,
+            "toolset": toolset,
+            "access_mode": access_mode,
+            "read_only_hint": access_mode == "read",
+            "destructive_hint": bool(destructive),
+            "idempotent_hint": bool(idempotent or access_mode == "read"),
+        }
+
+    def list_toolsets(self) -> List[Dict[str, Any]]:
+        grouped: Dict[str, List[str]] = {}
+        for name, entry in sorted(self._entries.items()):
+            grouped.setdefault(entry["toolset"], []).append(name)
+        return [
+            {
+                "toolset": ts,
+                "description": TOOLSET_DESCRIPTIONS.get(ts, ""),
+                "tool_count": len(names),
+                "tools": names,
+            }
+            for ts, names in sorted(grouped.items())
+        ]
+
+    def get_entry(self, name: str) -> Optional[Dict[str, Any]]:
+        return self._entries.get(name)
+
+
+TOOLSET_REGISTRY = ToolsetRegistry()
+_TOOL_MODE = (os.getenv("HOUDINILENS_TOOL_MODE") or "full").strip().lower()
+_ENABLE_OPUS = bool(
+    os.getenv("HOUDINILENS_ENABLE_OPUS") == "1"
+    or (RAPIDAPI_HOST_URL and RAPIDAPI_HOST and RAPIDAPI_KEY)
+)
+
+
+# Now define the MCP server that Claude/Codex/Cursor/Gemini talk to over stdio
 mcp = FastMCP(
     "HoudiniLens",
     instructions=(
-        "Read get_session_capabilities and focused context before editing. "
-        "Discover installed node types and parameter names instead of guessing. "
-        "For coherent builds, use get_graph_revision then apply_graph_patch with that revision "
-        "and a unique idempotency key. Inspect failure state and reconcile unknown outcomes "
-        "before retrying. Routine edits do not explicitly cook; queue validate_node through "
-        "start_houdini_job after meaningful edits. Inconclusive validation is not a full pass. "
-        "Viewport capture queues by default; retrieve native images with get_job_result. "
-        "Prefer these typed tools over execute_houdini_code."
+        "HoudiniLens v2.0 Dual-Engine MCP for SideFX Houdini. "
+        "Read get_session_capabilities and get_hardware_profile first, then inspect_network(detail='summary'|'standard', output_format='compact_text') "
+        "or trace_dependencies before editing. Discover node types/docs with list_node_types, get_node_type_schema, and search_houdini_docs. "
+        "Use apply_graph_patch (supports nested subnets, expressions, ramps, multiparms, named ports, delete, colors, boxes, notes) "
+        "with expected_revision and idempotency_key. Use author_node_code for VEX/OpenCL/Python/APEX. "
+        "Offload heavy sweeps and clean-room tests to sweep_variants / run_in_worker on warm hython workers. "
+        "Queue validate_node or render_solaris_preview(engine='auto') for async verification; compare_renders and render_contact_sheet "
+        "reduce vision tokens. Prefer typed tools over execute_houdini_code."
     ),
 )
+
+_RAW_MCP_CALL_TOOL = mcp.call_tool
+
+
+async def _wire_error_aware_call_tool(name: str, arguments: dict[str, Any]):
+    """Convert structured error dicts into MCP wire isError=True while preserving JSON verbatim."""
+    result = await _RAW_MCP_CALL_TOOL(name, arguments)
+    if len(result) == 1 and isinstance(result[0], TextContent):
+        try:
+            parsed = json.loads(result[0].text)
+            if isinstance(parsed, dict) and parsed.get("status") == "error":
+                raise ToolError(result[0].text)
+        except json.JSONDecodeError:
+            pass
+    return result
+
+
+mcp.call_tool = _wire_error_aware_call_tool
+if hasattr(mcp, "_setup_handlers"):
+    mcp._setup_handlers()
+
 
 @asynccontextmanager
 async def server_lifespan(app: FastMCP):
     """Startup/shutdown logic. Called automatically by fastmcp."""
-    logger.info("HoudiniLens MCP bridge starting up (stdio).")
-    # Attempt to connect right away? Or lazily on first call? Lazy seems safer.
-    # try:
-    #     get_houdini_connection()
-    #     logger.info("Successfully connected to Houdini on startup.")
-    # except Exception as e:
-    #     logger.warning(f"Could not connect to Houdini on startup: {e}")
-    #     logger.warning("Make sure HoudiniLens is running in Houdini on port 9877.")
-    yield {} # Context is empty for now
+    logger.info("HoudiniLens v2.0 MCP bridge starting up (stdio, mode=%s).", _TOOL_MODE)
+    yield {}
     logger.info("HoudiniLens MCP bridge shutting down.")
-    global _houdini_connection
-    if _houdini_connection is not None:
-        _houdini_connection.disconnect()
-        _houdini_connection = None
-    global _job_status_connection
-    if _job_status_connection is not None:
-        _job_status_connection.disconnect()
-        _job_status_connection = None
-    logger.info("Connection to Houdini closed.")
+    _reset_connections()
+    global _worker_pool
+    if _worker_pool is not None:
+        _worker_pool.shutdown()
+        _worker_pool = None
+    logger.info("Connection to Houdini and worker pool closed.")
+
 
 mcp.lifespan = server_lifespan
 
@@ -734,9 +868,9 @@ def get_session_capabilities(ctx: Context) -> dict:
 
 
 @mcp.tool()
-def get_graph_revision(ctx: Context, path: str) -> dict:
-    """Fingerprint one network's direct children before a patch. No full-HIP traversal or cook."""
-    return _send_houdini("get_graph_revision", {"path": path})
+def get_graph_revision(ctx: Context, path: str, depth: str = "direct_children") -> dict:
+    """Fingerprint a network's direct children (or recursive subtree) before a patch."""
+    return _send_houdini("get_graph_revision", {"path": path, "depth": depth})
 
 
 @mcp.tool()
@@ -747,15 +881,14 @@ def apply_graph_patch(
     expected_revision: str,
     idempotency_key: str,
     dry_run: bool = False,
+    allow_nested: bool = False,
 ) -> dict:
-    """Apply a scoped, recoverable SOP/OBJ graph change without intermediate explicit cooks.
+    """Apply a scoped, recoverable v2.0 graph change without intermediate explicit cooks.
 
-    Read get_graph_revision first; use its token as expected_revision. Reuse the
-    same unique idempotency_key only for the identical request after a lost reply.
-    Paths must be direct children of scope_path; new nodes use @alias references.
-    No arbitrary Python, external writes, deletion, or HDA definition updates.
-    Recovery covers supported graph edits, not external callback side effects.
-    After success queue validate_node and a viewport capture through start_houdini_job.
+    Supports create (with optional parent @alias/nested path and color), set_parameters,
+    set_expression, set_ramp, set_multiparm, connect/disconnect, connect_named/disconnect_named,
+    rename, delete (journaled restore on rollback), set_flags, set_comment, set_position,
+    set_color, create_network_box, and create_sticky_note.
     """
     return _send_houdini("apply_graph_patch", {
         "scope_path": scope_path,
@@ -763,6 +896,7 @@ def apply_graph_patch(
         "expected_revision": expected_revision,
         "idempotency_key": idempotency_key,
         "dry_run": dry_run,
+        "allow_nested": allow_nested,
     })
 
 
@@ -1520,18 +1654,792 @@ def get_opus_job_result(batch_job_id: str) -> dict:
 # --- End get_opus_job_result helper ---
 
 
-# ... (rest of existing code, main function etc) ...
+# -------------------------------------------------------------------
+# HoudiniLens v2.0 Tools: Hardware, Sessions & Warm Worker Pool
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def get_hardware_profile(ctx: Context, refresh: bool = False) -> dict:
+    """Detect host CPU, RAM, GPUs, Houdini binaries, and recommended worker/Karma XPU budgets."""
+    try:
+        profile = detect_hardware_profile(refresh=refresh)
+        return success(profile)
+    except Exception as exc:
+        return failure("hardware_probe_failed", str(exc), origin="mcp.hardware")
+
+
+@mcp.tool()
+def list_sessions(
+    ctx: Context,
+    prune_dead: bool = True,
+    probe_live: bool = False,
+    kind: str = None,
+) -> dict:
+    """List registered Houdini GUI and headless hython sessions ordered by priority."""
+    try:
+        sessions = _session_registry.list_sessions(
+            prune_dead=prune_dead, probe_live=probe_live, kind=kind
+        )
+        host, port, status_port = _active_target()
+        return success({
+            "active_target": {"host": host, "port": port, "status_port": status_port},
+            "selected_session_id": _selected_session.get("session_id") if _selected_session else None,
+            "session_count": len(sessions),
+            "sessions": sessions,
+        })
+    except Exception as exc:
+        return failure("session_list_failed", str(exc), origin="mcp.sessions")
+
+
+@mcp.tool()
+def select_session(ctx: Context, session_id: str = None) -> dict:
+    """Route subsequent MCP calls to a specific live Houdini session (or reset to default if omitted)."""
+    global _selected_session
+    try:
+        if not session_id:
+            _selected_session = None
+            _reset_connections()
+            host, port, status_port = _active_target()
+            return success({"mode": "default_auto", "host": host, "port": port, "status_port": status_port})
+        resolved = _session_registry.resolve_session(session_id=session_id)
+        _selected_session = resolved
+        _reset_connections()
+        return success({"mode": "pinned", "session": resolved})
+    except Exception as exc:
+        return failure("session_select_failed", str(exc), origin="mcp.sessions")
+
+
+@mcp.tool()
+def manage_worker_pool(
+    ctx: Context,
+    action: str = "status",
+    target_count: int = None,
+) -> dict:
+    """Inspect, scale, or shut down the warm background hython worker pool."""
+    act = str(action or "status").strip().lower()
+    pool = _get_worker_pool()
+    try:
+        if act == "status":
+            return success(pool.status())
+        if act == "scale":
+            if target_count is None:
+                return failure("invalid_argument", "target_count is required when action='scale'.", origin="mcp.workers")
+            return success(pool.scale(target_count))
+        if act == "shutdown":
+            pool.shutdown()
+            return success(pool.status())
+        return failure(
+            "invalid_argument",
+            f"Unsupported action '{action}'. Use status, scale, or shutdown.",
+            origin="mcp.workers",
+        )
+    except Exception as exc:
+        return failure("worker_pool_error", str(exc), origin="mcp.workers")
+
+
+@mcp.tool()
+def run_in_worker(
+    ctx: Context,
+    command: str,
+    parameters: Dict[str, Any] = None,
+    timeout_s: float = 120.0,
+) -> dict:
+    """Execute one HoudiniLens command on an idle warm hython worker (offloading the GUI)."""
+    try:
+        pool = _get_worker_pool()
+        return pool.execute_task(command, parameters or {}, timeout=float(timeout_s))
+    except Exception as exc:
+        return failure("worker_task_failed", str(exc), origin="mcp.workers")
+
+
+@mcp.tool()
+def sweep_variants(
+    ctx: Context,
+    base_setup: Dict[str, Any],
+    variants: List[Dict[str, Any]],
+    max_concurrency: int = None,
+    timeout_s: float = 180.0,
+    build_contact_sheet: bool = False,
+    columns: int = 2,
+    tile_width: int = 320,
+    tile_height: int = 320,
+) -> Any:
+    """Run parameter/seed variants concurrently across warm hython workers with optional contact sheet."""
+    try:
+        pool = _get_worker_pool()
+        sweep_res = pool.sweep_variants(
+            base_setup or {},
+            variants,
+            max_concurrency=max_concurrency,
+            timeout=float(timeout_s),
+        )
+        if build_contact_sheet:
+            entries = []
+            for item in sweep_res.get("variants") or []:
+                preview = item.get("preview") or {}
+                b64 = preview.get("image_base64")
+                fp = preview.get("filepath_on_server")
+                if b64 or fp:
+                    entries.append({
+                        "label": item.get("label"),
+                        "verdict": item.get("verdict"),
+                        "image_base64": b64,
+                        "path": fp,
+                    })
+            if entries:
+                sheet = _local_contact_sheet(
+                    entries,
+                    columns=columns,
+                    tile_width=tile_width,
+                    tile_height=tile_height,
+                    include_base64=True,
+                )
+                sweep_res["contact_sheet"] = {
+                    k: v for k, v in sheet.items() if k != "image_base64"
+                }
+                return _image_tool_result(success({
+                    "sweep": sweep_res,
+                    "format": "png",
+                    "image_base64": sheet["image_base64"],
+                }))
+        return success(sweep_res)
+    except Exception as exc:
+        return failure("sweep_failed", str(exc), origin="mcp.workers.sweep")
+
+
+# -------------------------------------------------------------------
+# HoudiniLens v2.0 Tools: Tiered Inspection, Indexing & Docs Search
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def inspect_network(
+    ctx: Context,
+    path: str = None,
+    detail: str = "standard",
+    output_format: str = "json",
+    limit: int = 200,
+    offset: int = 0,
+    evaluate: bool = False,
+) -> dict:
+    """Token-efficient tiered network inspection (summary/standard/full, json or compact_text). Never cooks unless evaluate=True."""
+    payload = {
+        "detail": detail,
+        "output_format": output_format,
+        "limit": limit,
+        "offset": offset,
+        "evaluate": evaluate,
+    }
+    if path:
+        payload["path"] = path
+    return _send_houdini("inspect_network", payload)
+
+
+@mcp.tool()
+def inspect_nodes(
+    ctx: Context,
+    paths: List[str],
+    detail: str = "standard",
+    evaluate: bool = False,
+) -> dict:
+    """Batch-inspect up to 50 Houdini nodes in one call with fuzzy suggestions for missing paths."""
+    return _send_houdini("inspect_nodes", {
+        "paths": paths,
+        "detail": detail,
+        "evaluate": evaluate,
+    })
+
+
+@mcp.tool()
+def trace_dependencies(
+    ctx: Context,
+    path: str,
+    direction: str = "both",
+    max_depth: int = 6,
+    include_references: bool = True,
+) -> dict:
+    """Trace wire edges AND cross-network channel/object_merge/stage/material references without cooking."""
+    return _send_houdini("trace_dependencies", {
+        "path": path,
+        "direction": direction,
+        "max_depth": max_depth,
+        "include_references": include_references,
+    })
+
+
+@mcp.tool()
+def audit_scene(
+    ctx: Context,
+    scope_path: str = "/",
+    check_files: bool = True,
+    max_nodes: int = 25000,
+) -> dict:
+    """Audit scene for missing files, cook errors, warnings, unlocked HDAs, and unconnected SOP nodes."""
+    return _send_houdini("audit_scene", {
+        "scope_path": scope_path,
+        "check_files": check_files,
+        "max_nodes": max_nodes,
+    }, timeout=60.0)
+
+
+@mcp.tool()
+def search_houdini_docs(
+    ctx: Context,
+    query: str,
+    domain: str = "all",
+    limit: int = 8,
+) -> dict:
+    """Search curated H21/H22 idioms, live hou API docstrings, and local $HFS help ZIPs."""
+    resp = _send_houdini("search_houdini_docs", {
+        "query": query,
+        "domain": domain,
+        "limit": limit,
+    })
+    if resp.get("status") == "success":
+        return resp
+    # Fall back seamlessly to local offline curated cards + HFS help when Houdini isn't connected.
+    try:
+        return success(_local_search_docs(query, domain=domain, limit=limit))
+    except Exception as exc:
+        return failure("docs_search_failed", str(exc), origin="mcp.docs")
+
+
+# -------------------------------------------------------------------
+# HoudiniLens v2.0 Tools: Code Authoring (VEX, OpenCL GPU, Python, APEX)
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def author_node_code(
+    ctx: Context,
+    path: str = None,
+    parent_path: str = None,
+    node_type: str = "attribwrangle",
+    name: str = None,
+    code: str = None,
+    search_replace: List[Dict[str, str]] = None,
+    run_over: str = None,
+    spare_parameters: List[Dict[str, Any]] = None,
+    auto_create_ch_parms: bool = False,
+    code_parm: str = None,
+    verify: bool = True,
+) -> dict:
+    """Create or patch VEX/OpenCL/Python/APEX node code with ch*() extraction, line diagnostics, and attribute diff."""
+    payload: Dict[str, Any] = {
+        "node_type": node_type,
+        "auto_create_ch_parms": auto_create_ch_parms,
+        "verify": verify,
+    }
+    if path is not None:
+        payload["path"] = path
+    if parent_path is not None:
+        payload["parent_path"] = parent_path
+    if name is not None:
+        payload["name"] = name
+    if code is not None:
+        payload["code"] = code
+    if search_replace is not None:
+        payload["search_replace"] = search_replace
+    if run_over is not None:
+        payload["run_over"] = run_over
+    if spare_parameters is not None:
+        payload["spare_parameters"] = spare_parameters
+    if code_parm is not None:
+        payload["code_parm"] = code_parm
+    return _send_houdini("author_node_code", payload, timeout=60.0)
+
+
+# -------------------------------------------------------------------
+# HoudiniLens v2.0 Tools: Full HDA Engineering Lifecycle
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def configure_hda_interface(
+    ctx: Context,
+    path: str,
+    parameters: List[Dict[str, Any]],
+    clear_existing_spare: bool = False,
+    bind_children: bool = True,
+) -> dict:
+    """Declaratively build HDA/subnet parameter interfaces and bind internal child parameters."""
+    return _send_houdini("configure_hda_interface", {
+        "path": path,
+        "parameters": parameters,
+        "clear_existing_spare": clear_existing_spare,
+        "bind_children": bind_children,
+    })
+
+
+@mcp.tool()
+def update_hda_definition(
+    ctx: Context,
+    path: str,
+    new_version: str = None,
+    python_module: str = None,
+    help_text: str = None,
+    extra_sections: Dict[str, str] = None,
+    allow_in_place_overwrite: bool = False,
+) -> dict:
+    """Bump an HDA version or update HDA sections (PythonModule, Help) with atomic backup/rollback."""
+    payload: Dict[str, Any] = {
+        "path": path,
+        "allow_in_place_overwrite": allow_in_place_overwrite,
+    }
+    if new_version is not None:
+        payload["new_version"] = new_version
+    if python_module is not None:
+        payload["python_module"] = python_module
+    if help_text is not None:
+        payload["help_text"] = help_text
+    if extra_sections is not None:
+        payload["extra_sections"] = extra_sections
+    return _send_houdini("update_hda_definition", payload, timeout=60.0)
+
+
+@mcp.tool()
+def verify_hda_portability(ctx: Context, path: str, use_worker: bool = False) -> dict:
+    """Audit an HDA for external path leaks, missing files, lock state, and cook errors."""
+    if use_worker:
+        return _get_worker_pool().execute_task("audit_hda_portability", {"path": path}, timeout=60.0)
+    return _send_houdini("audit_hda_portability", {"path": path})
+
+
+# -------------------------------------------------------------------
+# HoudiniLens v2.0 Tools: Visual Diffing, Contact Sheets, Profiling, UI & Scene
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def compare_renders(
+    ctx: Context,
+    image_a_path: str,
+    image_b_path: str,
+    diff_output_path: str = None,
+    threshold: float = 0.05,
+) -> Any:
+    """Compare two renders (MAE, RMSE, PSNR, SSIM, silhouette IoU) and return a native diff heatmap image."""
+    try:
+        res = _local_compare_images(
+            image_a_path,
+            image_b_path,
+            diff_output_path=diff_output_path,
+            threshold=threshold,
+            include_base64=True,
+        )
+        return _image_tool_result(success(res))
+    except Exception as exc:
+        return failure("compare_renders_failed", str(exc), origin="mcp.vision")
+
+
+@mcp.tool()
+def render_contact_sheet(
+    ctx: Context,
+    image_entries: List[Dict[str, Any]],
+    columns: int = 2,
+    tile_width: int = 384,
+    tile_height: int = 384,
+    output_path: str = None,
+) -> Any:
+    """Composite multiple renders or variant thumbnails into one labeled contact-sheet PNG."""
+    try:
+        res = _local_contact_sheet(
+            image_entries,
+            columns=columns,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            output_path=output_path,
+            include_base64=True,
+        )
+        return _image_tool_result(success(res))
+    except Exception as exc:
+        return failure("contact_sheet_failed", str(exc), origin="mcp.vision")
+
+
+@mcp.tool()
+def render_turntable(
+    ctx: Context,
+    views: int = 6,
+    elevation: float = -20.0,
+    render_engine: str = "opengl",
+    karma_engine: str = "auto",
+    target_paths: List[str] = None,
+    resolution: List[int] = None,
+) -> dict:
+    """Queue a multi-angle turntable capture around the target asset."""
+    return _send_houdini("start_job", {
+        "operation": "render_turntable",
+        "parameters": {
+            "views": views,
+            "elevation": elevation,
+            "render_engine": render_engine,
+            "karma_engine": karma_engine,
+            "target_paths": target_paths,
+            "resolution": resolution,
+        },
+    })
+
+
+@mcp.tool()
+def profile_network(
+    ctx: Context,
+    path: str,
+    frames: List[float] = None,
+    top_n: int = 15,
+    force_cook: bool = True,
+) -> dict:
+    """Profile cook times, cook counts, memory usage, and receive optimization hints (OpenCL, compile blocks)."""
+    return _send_houdini("profile_network", {
+        "path": path,
+        "frames": frames,
+        "top_n": top_n,
+        "force_cook": force_cook,
+    }, timeout=120.0)
+
+
+@mcp.tool()
+def navigate_ui(
+    ctx: Context,
+    network_path: str = None,
+    select_paths: List[str] = None,
+    frame_target: bool = None,
+    shading_mode: str = None,
+) -> dict:
+    """Jump Houdini's Network Editor, selection, Scene Viewer framing, or shading mode."""
+    payload: Dict[str, Any] = {}
+    if network_path is not None:
+        payload["network_path"] = network_path
+    if select_paths is not None:
+        payload["select_paths"] = select_paths
+    if frame_target is not None:
+        payload["frame_target"] = frame_target
+    if shading_mode is not None:
+        payload["shading_mode"] = shading_mode
+    return _send_houdini("navigate_ui", payload)
+
+
+@mcp.tool()
+def manage_scene(
+    ctx: Context,
+    action: str = "info",
+    filepath: str = None,
+    ignore_unsaved: bool = False,
+    output_subdir: str = None,
+) -> dict:
+    """Inspect HIP info, save, save incremental _v### versions, load safely, or allocate versioned output dirs."""
+    payload: Dict[str, Any] = {"action": action, "ignore_unsaved": ignore_unsaved}
+    if filepath is not None:
+        payload["filepath"] = filepath
+    if output_subdir is not None:
+        payload["output_subdir"] = output_subdir
+    return _send_houdini("manage_scene", payload)
+
+
+# -------------------------------------------------------------------
+# UE 5.9-Style Tool Search Meta-Tools (keeps tools/list lean in tool_search mode)
+# -------------------------------------------------------------------
+
+@mcp.tool()
+def list_toolsets(ctx: Context) -> dict:
+    """List available HoudiniLens toolsets with descriptions and tool names."""
+    return success({"tool_mode": _TOOL_MODE, "toolsets": TOOLSET_REGISTRY.list_toolsets()})
+
+
+@mcp.tool()
+def describe_tools(ctx: Context, tool_names: List[str]) -> dict:
+    """Return full parameter schemas, descriptions, and access hints for named tools."""
+    found = []
+    missing = []
+    all_tools = _ALL_TOOL_OBJECTS
+    for name in tool_names:
+        tool_obj = all_tools.get(name)
+        if tool_obj is None:
+            missing.append(name)
+            continue
+        meta = TOOLSET_REGISTRY.get_entry(name) or {}
+        found.append({
+            "name": tool_obj.name,
+            "description": tool_obj.description,
+            "parameters": tool_obj.parameters,
+            **meta,
+        })
+    return success({"tools": found, "missing": missing})
+
+
+@mcp.tool()
+async def call_toolset_tool(ctx: Context, tool_name: str, arguments: Dict[str, Any] = None) -> Any:
+    """Invoke any registered HoudiniLens tool dynamically (used in tool_search mode)."""
+    tool_obj = _ALL_TOOL_OBJECTS.get(tool_name)
+    if tool_obj is None:
+        return failure("unknown_tool", f"Tool not found: {tool_name}", origin="mcp.tool_search")
+    fn = tool_obj.fn
+    args = dict(arguments or {})
+    sig = inspect.signature(fn)
+    if "ctx" in sig.parameters and "ctx" not in args:
+        args["ctx"] = ctx
+    result = fn(**args)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+# -------------------------------------------------------------------
+# MCP Resources (UE 5.9 pattern: read-only live URIs)
+# -------------------------------------------------------------------
+
+@mcp.resource("houdini://session/capabilities", mime_type="application/json")
+def resource_session_capabilities() -> str:
+    return json.dumps(_send_houdini("get_session_capabilities"), indent=2)
+
+
+@mcp.resource("houdini://hardware/profile", mime_type="application/json")
+def resource_hardware_profile() -> str:
+    return json.dumps(detect_hardware_profile(), indent=2)
+
+
+@mcp.resource("houdini://sessions/list", mime_type="application/json")
+def resource_sessions_list() -> str:
+    return json.dumps(_session_registry.list_sessions(prune_dead=True), indent=2)
+
+
+@mcp.resource("houdini://context/current", mime_type="application/json")
+def resource_current_context() -> str:
+    return json.dumps(_send_houdini("get_current_context"), indent=2)
+
+
+@mcp.resource("houdini://docs/topics", mime_type="application/json")
+def resource_doc_topics() -> str:
+    return json.dumps(list_doc_topics(), indent=2)
+
+
+@mcp.resource("houdini://skills/{skill_name}", mime_type="text/markdown")
+def resource_skill(skill_name: str) -> str:
+    safe_name = os.path.basename(skill_name)
+    skill_path = os.path.join(script_dir, "skills", safe_name, "SKILL.md")
+    if not os.path.isfile(skill_path):
+        raise ValueError(f"Skill not found: {safe_name}")
+    with open(skill_path, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+# -------------------------------------------------------------------
+# MCP Prompts (reusable production workflow templates)
+# -------------------------------------------------------------------
+
+@mcp.prompt(name="procedural_build", description="Plan, patch, validate, and visually review a Houdini SOP network.")
+def prompt_procedural_build(goal: str, scope_path: str = "/obj/asset") -> str:
+    return (
+        f"Build in Houdini scope `{scope_path}`: {goal}\n"
+        "1. Call `get_session_capabilities`, `get_hardware_profile`, and `inspect_network(path=scope_path, output_format='compact_text')`.\n"
+        "2. Discover node types/docs with `list_node_types` and `search_houdini_docs`.\n"
+        "3. Call `get_graph_revision` and submit a single `apply_graph_patch` (use `allow_nested=True` for subnets).\n"
+        "4. Author VEX/OpenCL via `author_node_code(..., auto_create_ch_parms=True, verify=True)`.\n"
+        "5. Queue `validate_node` and `capture_viewport_screenshot` via `start_houdini_job` / `get_job_result`.\n"
+        "6. Inspect `profile_network` if heavy, then report revision, validation verdict, and image findings."
+    )
+
+
+@mcp.prompt(name="vex_opencl_kernel", description="Author and verify a high-performance VEX wrangle or OpenCL GPU SOP.")
+def prompt_vex_opencl_kernel(spec: str, parent_path: str = "/obj/geo1", target: str = "vex") -> str:
+    return (
+        f"Author a `{target}` kernel in `{parent_path}`: {spec}\n"
+        "1. Check `search_houdini_docs(query=..., domain='vex'|'opencl')`.\n"
+        "2. Use `author_node_code` with `node_type='opencl'` or `'attribwrangle'` and `verify=True`.\n"
+        "3. Review structured `diagnostics` and `attribute_diff`; iterate with `search_replace` until error_count=0.\n"
+        "4. Benchmark with `profile_network` and validate with `validate_node(no_invalid_numbers=True)`."
+    )
+
+
+@mcp.prompt(name="solaris_lookdev", description="Inspect a Solaris stage, tune MaterialX shaders, and preview with Karma XPU.")
+def prompt_solaris_lookdev(lop_path: str, look_goal: str) -> str:
+    return (
+        f"Lookdev `{lop_path}`: {look_goal}\n"
+        "1. Call `inspect_solaris_stage(lop_path)` and `get_hardware_profile`.\n"
+        "2. Batch-edit shaders with `set_material_parameters` and named ports with `connect_vop_named`.\n"
+        "3. Preview with `render_solaris_preview(lop_path=lop_path, engine='auto', queued=True)`.\n"
+        "4. Diff before/after with `compare_renders` and report SSIM/PSNR alongside visual observations."
+    )
+
+
+@mcp.prompt(name="hda_release", description="Package, expose parameters, version, and clean-room verify an HDA.")
+def prompt_hda_release(subnet_path: str, type_name: str, library_path: str) -> str:
+    return (
+        f"Release HDA `{type_name}` from `{subnet_path}` to `{library_path}`:\n"
+        "1. Run `audit_scene(scope_path=subnet_path)` and `trace_dependencies(subnet_path)`.\n"
+        "2. Call `create_hda_from_subnet` with the versioned `type_name` and new `.hda` path.\n"
+        "3. Promote artist controls with `configure_hda_interface(..., bind_children=True)`.\n"
+        "4. Run `verify_hda_portability(..., use_worker=True)` in a clean headless worker.\n"
+        "5. Run `sweep_variants` with `build_contact_sheet=True` across boundary seeds."
+    )
+
+
+# -------------------------------------------------------------------
+# Toolset Registry Catalog & Tool Mode Management
+# -------------------------------------------------------------------
+
+_TOOLSET_ASSIGNMENTS: List[tuple[str, str, str, bool, bool]] = [
+    # (tool_name, toolset, access_mode, destructive, idempotent)
+    ("get_session_capabilities", "session", "read", False, True),
+    ("get_hardware_profile", "session", "read", False, True),
+    ("list_sessions", "session", "read", False, True),
+    ("select_session", "session", "write", False, True),
+    ("manage_worker_pool", "session", "execute", False, False),
+    ("run_in_worker", "session", "execute", False, False),
+    ("sweep_variants", "session", "execute", False, False),
+    ("get_scene_info", "inspect", "read", False, True),
+    ("get_current_context", "inspect", "read", False, True),
+    ("get_selection", "inspect", "read", False, True),
+    ("get_node", "inspect", "read", False, True),
+    ("get_network", "inspect", "read", False, True),
+    ("inspect_network", "inspect", "read", False, True),
+    ("inspect_nodes", "inspect", "read", False, True),
+    ("trace_dependencies", "inspect", "read", False, True),
+    ("audit_scene", "inspect", "read", False, True),
+    ("list_node_types", "inspect", "read", False, True),
+    ("get_node_type_schema", "inspect", "read", False, True),
+    ("list_parameters", "inspect", "read", False, True),
+    ("list_hdas", "inspect", "read", False, True),
+    ("search_houdini_docs", "inspect", "read", False, True),
+    ("get_graph_revision", "graph", "read", False, True),
+    ("apply_graph_patch", "graph", "write", False, True),
+    ("get_patch_status", "graph", "read", False, True),
+    ("create_node", "graph", "write", False, False),
+    ("modify_node", "graph", "write", False, False),
+    ("delete_node", "graph", "write", True, False),
+    ("set_parameters", "graph", "write", False, False),
+    ("connect_nodes", "graph", "write", False, True),
+    ("layout_children", "graph", "write", False, True),
+    ("layout_graph", "graph", "write", False, True),
+    ("set_flags", "graph", "write", False, True),
+    ("set_material", "graph", "write", False, False),
+    ("author_node_code", "code", "write", False, False),
+    ("inspect_hda", "hda", "read", False, True),
+    ("create_hda_from_subnet", "hda", "write", False, False),
+    ("configure_hda_interface", "hda", "write", False, False),
+    ("update_hda_definition", "hda", "write", False, False),
+    ("verify_hda_portability", "hda", "read", False, True),
+    ("inspect_solaris_stage", "solaris", "read", False, True),
+    ("set_material_parameters", "solaris", "write", False, False),
+    ("connect_vop_named", "solaris", "write", False, True),
+    ("render_solaris_preview", "solaris", "execute", False, True),
+    ("capture_viewport_screenshot", "vision", "execute", False, True),
+    ("render_single_view", "vision", "execute", False, True),
+    ("render_quad_views", "vision", "execute", False, True),
+    ("render_specific_camera", "vision", "execute", False, True),
+    ("render_turntable", "vision", "execute", False, True),
+    ("compare_renders", "vision", "read", False, True),
+    ("render_contact_sheet", "vision", "read", False, True),
+    ("get_cook_diagnostics", "validation", "read", False, True),
+    ("get_geometry_summary", "validation", "read", False, True),
+    ("validate_node", "validation", "read", False, True),
+    ("profile_network", "validation", "execute", False, True),
+    ("start_houdini_job", "jobs", "execute", False, False),
+    ("get_job_status", "jobs", "read", False, True),
+    ("get_job_result", "jobs", "read", False, True),
+    ("cancel_job", "jobs", "write", False, True),
+    ("list_jobs", "jobs", "read", False, True),
+    ("get_operation_status", "jobs", "read", False, True),
+    ("navigate_ui", "scene_ui", "write", False, True),
+    ("manage_scene", "scene_ui", "write", False, False),
+    ("execute_houdini_code", "escape", "execute", True, False),
+    ("opus_get_model_names", "opus", "read", False, True),
+    ("opus_get_model_params_schema", "opus", "read", False, True),
+    ("opus_create_model", "opus", "execute", False, False),
+    ("opus_variate_model", "opus", "execute", False, False),
+    ("opus_check_job_status", "opus", "read", False, True),
+    ("opus_import_model_url", "opus", "execute", False, False),
+    ("list_toolsets", "session", "read", False, True),
+    ("describe_tools", "session", "read", False, True),
+    ("call_toolset_tool", "session", "execute", False, False),
+]
+
+for _name, _ts, _mode, _destr, _idem in _TOOLSET_ASSIGNMENTS:
+    TOOLSET_REGISTRY.register(_name, _ts, _mode, destructive=_destr, idempotent=_idem)
+
+_OPUS_TOOL_NAMES = frozenset({
+    "opus_get_model_names",
+    "opus_get_model_params_schema",
+    "opus_create_model",
+    "opus_variate_model",
+    "opus_check_job_status",
+    "opus_import_model_url",
+})
+
+_COMPACT_TOOL_NAMES = frozenset({
+    "get_session_capabilities",
+    "get_hardware_profile",
+    "list_sessions",
+    "select_session",
+    "inspect_network",
+    "trace_dependencies",
+    "search_houdini_docs",
+    "list_node_types",
+    "get_node_type_schema",
+    "apply_graph_patch",
+    "get_graph_revision",
+    "author_node_code",
+    "validate_node",
+    "profile_network",
+    "capture_viewport_screenshot",
+    "render_solaris_preview",
+    "compare_renders",
+    "sweep_variants",
+    "start_houdini_job",
+    "get_job_status",
+    "get_job_result",
+    "cancel_job",
+    "execute_houdini_code",
+    "list_toolsets",
+    "describe_tools",
+    "call_toolset_tool",
+})
+
+_TOOL_SEARCH_META_NAMES = frozenset({
+    "list_toolsets",
+    "describe_tools",
+    "call_toolset_tool",
+    "get_session_capabilities",
+})
+
+# Snapshot every registered tool object before applying mode filters so
+# tool_search / call_toolset_tool can still dispatch to any tool.
+_ALL_TOOL_OBJECTS: Dict[str, Any] = {
+    t.name: t for t in mcp._tool_manager.list_tools()
+}
+
+
+def apply_tool_mode(mode: str = "full", *, enable_opus: Optional[bool] = None) -> List[str]:
+    """Filter exposed FastMCP tools according to ``full``, ``compact``, or ``tool_search``."""
+    global _TOOL_MODE
+    chosen = (mode or "full").strip().lower()
+    if chosen not in {"full", "compact", "tool_search"}:
+        raise ValueError(f"Unsupported tool mode: {mode}. Use full, compact, or tool_search.")
+    _TOOL_MODE = chosen
+    use_opus = _ENABLE_OPUS if enable_opus is None else bool(enable_opus)
+
+    exposed: Dict[str, Any] = {}
+    for name, tool_obj in _ALL_TOOL_OBJECTS.items():
+        if name in _OPUS_TOOL_NAMES and not use_opus:
+            continue
+        if chosen == "tool_search" and name not in _TOOL_SEARCH_META_NAMES:
+            continue
+        if chosen == "compact" and name not in _COMPACT_TOOL_NAMES:
+            continue
+        exposed[name] = tool_obj
+    mcp._tool_manager._tools = exposed
+    return sorted(exposed)
+
+
+# Apply initial tool filtering based on env vars.
+# OPUS tools stay gated off unless credentials or HOUDINILENS_ENABLE_OPUS=1 are set.
+apply_tool_mode(_TOOL_MODE, enable_opus=_ENABLE_OPUS)
 
 
 def main():
     """Run the MCP server on stdio."""
-    if not RAPIDAPI_HOST_URL or not RAPIDAPI_HOST or not RAPIDAPI_KEY:
-        logger.warning("OPUS tools are disabled because RapidAPI settings are incomplete.")
-    else:
-        logger.info(f"Using RapidAPI Host URL: {RAPIDAPI_HOST_URL}")
-        logger.info(f"Using RapidAPI Host Header: {RAPIDAPI_HOST}")
+    if not _ENABLE_OPUS:
+        logger.info("OPUS tools disabled (set HOUDINILENS_ENABLE_OPUS=1 or configure RapidAPI in urls.env to enable).")
+    logger.info("HoudiniLens v2.0 starting in tool_mode=%s (%d tools exposed).", _TOOL_MODE, len(mcp._tool_manager.list_tools()))
     logger.info(f"Langchain available: {LANGCHAIN_AVAILABLE}")
     mcp.run()
 
+
 if __name__ == "__main__":
     main()
+

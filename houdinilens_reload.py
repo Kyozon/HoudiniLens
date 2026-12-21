@@ -34,6 +34,10 @@ def transfer_reload_state(old_server, replacement):
         replacement._graph_expired_idempotency_bits = bytearray(expired_bits)
     if hasattr(old_server, "_graph_session_token"):
         replacement._graph_session_token = old_server._graph_session_token
+    if hasattr(old_server, "_session_id"):
+        replacement._session_id = old_server._session_id
+    if hasattr(old_server, "_session_kind"):
+        replacement._session_kind = old_server._session_kind
 
     old_jobs = getattr(old_server, "jobs", None)
     if old_jobs is not None:

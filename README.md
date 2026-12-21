@@ -1,139 +1,93 @@
-# HoudiniLens
+# HoudiniLens v2.0
 
-HoudiniLens is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) bridge for inspecting, editing, validating, and visually reviewing a live [SideFX Houdini](https://www.sidefx.com/) session from an MCP-capable AI client.
-
-It works against the `.hip` file already open in Houdini, so an agent can focus on the active network instead of repeatedly loading and scanning the whole scene with `hython`.
+HoudiniLens v2.0 is a **Hybrid Dual-Engine** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) interface for SideFX Houdini (20.5 / 21 / 22+). It pairs an event-driven live Houdini GUI bridge (`<2ms` socket dispatch via `QSocketNotifier`) with an optional hardware-budgeted pool of warm headless `hython` workers and non-blocking cancellable `husk` subprocesses.
 
 ```text
-MCP client <-- stdio --> houdini_mcp_server.py
-                              |
-                    localhost TCP/JSON
-                       9877 commands
-                       9878 job status
-                              |
-                    Live Houdini session
+MCP Client (Claude / Codex / Cursor / Gemini / Antigravity)
+        │  stdio (full / compact / tool_search modes)
+        ▼
+houdini_mcp_server.py (ToolsetRegistry · Wire isError · Resources · Prompts)
+   ├──▶ Live Houdini GUI (QSocketNotifier + 25ms fallback + BG subprocess runner)
+   │       ├── Transactional Graph Patch v2 (nested, expressions, ramps, multiparms, delete)
+   │       ├── VEX / OpenCL GPU / Python / APEX Code Authoring + diagnostics
+   │       ├── Tiered Inspection, Cross-Network Dependency Tracer & Scene Auditor
+   │       ├── Vectorized Bulk Float Validation & perfMon Profiler
+   │       ├── HDA Lifecycle (package, promote, version, portability audit)
+   │       └── Viewport / Solaris Karma XPU (async off-thread husk) + Diff/Contact Sheets
+   └──▶ Warm Headless hython Worker Pool (Qt-free selectors event loop)
+           └── Parallel Variant Sweeps & Clean-Room HDA Portability Tests
 ```
 
-## What it can do
+## Quick Start
 
-| Area | MCP tools |
-| --- | --- |
-| Live inspection | `get_session_capabilities`, `get_scene_info`, `get_current_context`, `get_selection`, `get_node`, `get_network` |
-| Graph changes | `get_graph_revision`, `apply_graph_patch`, `get_patch_status`, `get_operation_status` |
-| Discovery | `list_node_types`, `get_node_type_schema`, `list_parameters`, `list_hdas` |
-| HDA development | `inspect_hda`, `create_hda_from_subnet` |
-| Editing | `create_node`, `modify_node`, `delete_node`, `set_parameters`, `connect_nodes`, `layout_children`, `layout_graph`, `set_flags`, `set_material` |
-| Validation | `get_cook_diagnostics`, `get_geometry_summary`, `validate_node` |
-| Visual review | `capture_viewport_screenshot`, `render_single_view`, `render_quad_views`, `render_specific_camera` |
-| Background work | `start_houdini_job`, `get_job_status`, `get_job_result`, `cancel_job`, `list_jobs` |
-| Optional OPUS | model discovery, generation, variation, job polling, and GLTF/USD import |
-| Escape hatch | `execute_houdini_code` for operations not covered by typed tools |
+### 1. Install dependencies & inspect hardware
 
-Routine edits are grouped in Houdini's undo stack. Results use structured success/error envelopes, large listings are paginated, screenshots and renders return native MCP image content, and geometry checks can report topology, bounds, attributes, groups, cook messages, and non-finite numeric values.
-
-## Requirements
-
-- An interactive Houdini session using Python 3. Houdini 22.0.429 on macOS is the tested build for v1.1; other versions need their own integration checks.
-- Python 3.12 or newer for the external MCP bridge.
-- [`uv`](https://docs.astral.sh/uv/) for the commands below, or an equivalent Python environment.
-- An MCP client that supports stdio servers.
-
-## Quick start
-
-Clone the repository and install the bridge dependencies:
-
-```powershell
+```bash
 git clone https://github.com/Kyozon/HoudiniLens.git
 cd HoudiniLens
 uv sync --frozen
+uv run python houdinilens_cli.py doctor
 ```
 
-In Houdini, create a shelf tool with the following script. Replace the path with your clone's path:
+### 2. Zero-clobber Houdini autostart package
+
+Instead of editing your own `scripts/pythonrc.py`, install a self-contained Houdini package manifest:
+
+```bash
+uv run python houdinilens_cli.py install-package --autostart --houdini-version 22.0
+```
+
+You can also still launch/hot-reload interactively from a shelf tool:
 
 ```python
 import runpy
-runpy.run_path(r"C:\path\to\HoudiniLens\start_houdinilens_in_houdini.py")
+runpy.run_path(r"/path/to/HoudiniLens/start_houdinilens_in_houdini.py")
 ```
 
-This loads a replacement before stopping the old bridge and restores the old instance if startup fails. Finish or cancel pending jobs before reloading. Reconnect the MCP client after upgrading to refresh its tool schemas. To stop it manually:
+### 3. Generate MCP client configuration
 
-```python
-import HoudiniLens
-HoudiniLens.stop_server()
+```bash
+uv run python houdinilens_cli.py generate-config --client claude-code --tool-mode full
+# Supported clients: claude-code, claude-desktop, cursor, codex, vscode, gemini, antigravity
+# Supported modes:   full (default), compact (26 core tools), tool_search (4 UE5.9-style meta-tools)
 ```
 
-Configure your MCP client to launch the bridge. Most clients accept the same JSON shape:
+## What's New in v2.0
 
-```json
-{
-  "mcpServers": {
-    "houdinilens": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "C:/path/to/HoudiniLens",
-        "run",
-        "python",
-        "houdini_mcp_server.py"
-      ]
-    }
-  }
-}
+| Area | Highlights |
+| --- | --- |
+| **Execution Topology** | Hybrid Dual-Engine: live GUI (`QSocketNotifier`) + warm `hython` worker pool (`selectors` loop) + off-thread cancellable `husk` subprocesses. |
+| **Hardware Awareness** | `get_hardware_profile` detects CPU, RAM, NVIDIA/Apple/DRM GPUs, OpenCL, and Houdini binaries to auto-select Karma `xpu`/`cpu` and safe worker budgets. |
+| **Multi-Session Routing** | Atomic session registry (`~/.houdinilens/sessions`) + `list_sessions` / `select_session` to route across multiple GUI windows and workers. |
+| **Graph Patch Kernel v2** | Nested subnet authoring (`allow_nested=True`), `set_expression`, `set_ramp`, `set_multiparm`, `connect_named`/`disconnect_named`, journaled `delete`, `set_color`, `create_network_box`, `create_sticky_note`. |
+| **Code Authoring** | `author_node_code` for VEX/OpenCL GPU/Python/APEX with `search_replace`, auto `ch*()` spare-parameter creation, line/col diagnostics, and attribute diffs. |
+| **Inspection, Index & Docs** | `inspect_network` (`summary`/`standard`/`full` + `compact_text`), `inspect_nodes` batching, `trace_dependencies` (wires + `ch*()` + `object_merge` + stage/material), `audit_scene`, and offline `search_houdini_docs`. |
+| **Validation & Profiling** | C-speed vectorized bulk float buffer NaN/Inf scanning (`numpy` or stdlib `array`), modeling assertions (`min_nonzero_axes`, `require_normals`, `unit_normals`, `require_uvs`, `uv_nonzero_bounds`, `no_degenerate_primitives`), and `profile_network`. |
+| **HDA Engineering** | Full lifecycle: `inspect_hda`, `create_hda_from_subnet`, `configure_hda_interface`, `update_hda_definition` (atomic backup/rollback), and `verify_hda_portability`. |
+| **Visual Intelligence** | Pure-Python PNG diffing (`compare_renders`: MAE, RMSE, PSNR, SSIM, silhouette IoU + heatmap), labeled `render_contact_sheet`, and `render_turntable`. |
+| **MCP Protocol Hygiene** | Wire-level `isError: true` on structured error envelopes, `ToolsetRegistry` with safety hints, `tool_search` meta-tools, 6 live MCP Resources, 4 MCP Prompts, and 4 `SKILL.md` guides. |
+
+OPUS generative tools are preserved and gated behind `HOUDINILENS_ENABLE_OPUS=1` or configured RapidAPI credentials in `urls.env` so default schemas stay clean.
+
+## Documentation
+
+- [Architecture & Competitive Benchmark (vs Blender 5.3 MCP & UE 5.9 MCP)](docs/ARCHITECTURE_v2.md)
+- [v2.0 Usage Guide](docs/USAGE_v2.0.md)
+- [Legacy v1.1 Usage Guide](docs/USAGE_v1.1.md)
+
+## Development & Tests
+
+```bash
+.venv/bin/python -m pytest -v
+.venv/bin/python houdinilens_cli.py doctor --json
 ```
 
-Restart the MCP client after changing its configuration. Houdini must be open and the shelf tool must be running before the bridge can execute tools.
-
-### Custom ports
-
-The default command port is `9877`; job status uses the next port, `9878`. Set `HOUDINILENS_PORT` to the same value in both Houdini and the MCP server configuration to override the command port.
-
-## Recommended agent workflow
-
-1. Read `get_session_capabilities`, then `get_current_context`, `get_selection`, or the relevant `get_network` page.
-2. Use the discovery tools before creating unfamiliar nodes or setting unfamiliar parameters.
-3. For a coherent build, read `get_graph_revision(path)` and submit `apply_graph_patch` with that revision, a unique idempotency key, and up to 200 operations on direct children. Legacy create/modify/parameter/connect/flag tools use the same recovery kernel.
-4. Edits return cached diagnostics and avoid intermediate explicit cooks. Queue `validate_node`, `get_geometry_summary`, or `get_cook_diagnostics` (`cook=true`) through `start_houdini_job` for costly checks. Numeric scans report pass/fail/inconclusive with coverage; `passed=null` is not proof of clean geometry.
-5. `capture_viewport_screenshot` queues by default. Poll and retrieve the native image through `get_job_result`. Set `queued=false` only for deliberate synchronous capture. Overlay capture remains the default; use `beauty_pass=true` for clean images.
-6. Reconcile a lost mutation response with `get_operation_status(request_id)`. Reuse a graph idempotency key only for an identical request. A new edit or revised precondition needs a new key.
-
-See [the v1.1 workflow and limits](docs/USAGE_v1.1.md) for a graph patch example and HDA export instructions.
-
-The status service stays responsive while a long operation occupies Houdini's main thread. Queued jobs can be cancelled; a job already running in Houdini cannot be interrupted safely.
-
-## Rendering notes
-
-Single- and quad-view renders use uniquely named temporary 512 x 512 camera/ROP resources and remove them on completion or failure. Existing `MCP_CAMERA`, `MCP_CAM_CENTER`, and render nodes are preserved. Optional `target_paths` scope previews to objects (or their displayed SOPs). Quad previews include three orthographic views and a perspective view.
-
-The legacy `opengl` engine option now selects the Flipbook ROP where available, with an older-operator fallback. Karma CPU/XPU and Mantra paths remain available where their operators exist; operator presence alone does not certify renderer/platform support.
-
-Viewport capture is non-destructive and removes its temporary PNG after encoding it into the MCP response.
-
-## Optional OPUS integration
-
-Copy `urls.env.example` to `urls.env`, add your RapidAPI key, and subscribe to the OPUS API. `urls.env` is ignored by Git. Without these values, the core Houdini tools still work and the bridge reports that OPUS is disabled.
-
-```dotenv
-RAPIDAPI_HOST_URL=https://opus5.p.rapidapi.com/
-RAPIDAPI_HOST=opus5.p.rapidapi.com
-RAPIDAPI_KEY=your_key_here
-```
-
-Imported archives are unpacked under the system temporary directory. Houdini keeps the extracted files because the created `gltf_hierarchy` node references them.
-
-## Development
-
-The pure-Python contract, bridge, queue, and validation behavior can be tested without Houdini:
-
-```powershell
-uv run --with pytest python -m pytest -q
-```
-
-Run `tests/houdini_smoke.py`, `tests/houdini_hda_smoke.py`, `tests/houdini_reload_smoke.py`, and `tests/houdini_render_smoke.py` with the installed `hython` for real-Houdini tests in separate empty processes. They do not load the artist's HIP. Viewport capture still requires an interactive session; headless rendering also requires a supported graphics device. On macOS Houdini 22.0.429, the render smoke currently detects clipped Flipbook output, reproduced with native Houdini nodes. Use live viewport capture for verified visual review; targeted camera previews remain unverified on this build.
+HoudiniLens ships standalone pure-Python unit & integration tests (including live loopback TCP + MCP wire protocol tests) that run without Houdini, plus `tests/houdini_*_smoke.py` scripts for real `hython` verification.
 
 ## Security
 
-HoudiniLens binds to `localhost` by default, but any local process that reaches its command port can modify the open scene and invoke `execute_houdini_code`. Start the server only when needed, keep it loopback-only, and stop it when the session is finished.
+HoudiniLens binds strictly to loopback (`127.0.0.1` / `localhost`). Arbitrary Python execution (`execute_houdini_code`) is exposed to local clients that can reach the port. Keep it loopback-only and disable autostart on untrusted machines.
 
-## Credits and license
+## Credits and License
 
-HoudiniLens is derived from [capoomgit/houdini-mcp](https://github.com/capoomgit/houdini-mcp), which was inspired by [ahujasid/blender-mcp](https://github.com/ahujasid/blender-mcp). Released under the [MIT License](LICENSE).
+Derived from [capoomgit/houdini-mcp](https://github.com/capoomgit/houdini-mcp). Released under the [MIT License](LICENSE).
