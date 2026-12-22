@@ -140,7 +140,7 @@ class McpV2ProtocolTests(unittest.TestCase):
             bridge._reset_connections()
             caps = bridge.get_session_capabilities(None)
             self.assertEqual(caps["status"], "success")
-            self.assertEqual(caps["result"]["extension_version"], [3, 0, 0])
+            self.assertEqual(caps["result"]["extension_version"], [3, 1, 0])
             self.assertIn("author_node_code", caps["result"]["operations"])
             self.assertIn("configure_hda_interface", caps["result"]["operations"])
             self.assertIn("set_material_parameters", caps["result"]["operations"])

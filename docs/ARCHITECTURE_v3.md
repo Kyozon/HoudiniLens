@@ -1,6 +1,6 @@
 # HoudiniLens v3.0 Architecture
 
-HoudiniLens **v3.0.0** (protocol version **4**) completes all 6 v3.0 architectural pillars and integrates the reality-to-USD spatial metrology design from the Astra v18 handoff while remaining 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
+HoudiniLens **v3.1.0** (protocol version **5**) completes all 6 v3.0 architectural pillars, integrates the reality-to-USD spatial metrology design from the Astra v18 handoff, and closes all Pass 9I district-scale production gaps while remaining 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
 
 ## The Six Pillars
 
@@ -13,12 +13,12 @@ HoudiniLens **v3.0.0** (protocol version **4**) completes all 6 v3.0 architectur
    - `subscribe_live_events`, `poll_live_events`, and `compute_graph_diff` track selection changes and human graph edits automatically.
    - `export_subgraph_delta` (portable JSON + `.cpio` + boundary geo), `fork_and_benchmark_subgraph` (isolated temporary subnets, live scope untouched), and `merge_subgraph_delta` (atomic, revision-guarded, undo-fused).
 3. **Pluggable CV Worker & Reality-to-USD Spatial Metrology (`houdinilens_cv_worker.py`, `houdinilens_metrology.py`)**
-   - Pure-Python header/EXIF parser, SHA-256 reference inventory, and strict temporal policy (`recent_candidate`, `context_only`, `review`, `quarantine` — never substitutes `published` date for `capture` date).
+   - Pure-Python header/EXIF + PNG `tEXt` capture parser, SHA-256 reference inventory (with `sources.csv` globs, auto-loaded `frames_manifest.json`/`manifest.json`/`<stem>.json` sidecars, and `parent_capture_date`), and strict temporal policy (`recent_candidate`, `context_only`, `review`, `quarantine` — never substitutes `published` date for `capture` date).
    - External persistent CV worker bridge (MLX SAM 3.1 / DINOv2 / Apple Vision OCR) with strict `incomplete_worker` / `stale_evidence` SHA-256 receipt gates.
-   - Configurable composed-stage extraction (`missing_coverage` refusal + double coordinate-frame transform guard).
-   - Pure-Python median-split AABB BVH raycaster & plane slicer, camera calibration fingerprints (distinct from render digests), batch-independent 1-to-1 camera matching, Levenberg–Marquardt PnP camera solver with held-out RMS validation, synchronized multi-AOV EXR passes (`Beauty`, `Clay`, `Albedo`, `depth.Z`, `P`, `N`, `DirectLight`, `Emission`, `PrimID`, `InstanceID`, `MaterialID`, `FaceID`), `pick_viewport_pixel(x, y)`, Umeyama/Kabsch 3D similarity registration, volumetric + raycast protected-region invariants, full-width pedestrian corridor checks, and causal Finding Schema v1.0 reporting (`INCONCLUSIVE_WITHHELD` never masquerades as `PASS_VERIFIED`).
+   - Configurable composed-stage extraction with `Usd.TraverseInstanceProxies()`, `UsdGeom.BBoxCache` spatial pre-culling, fast file-layer hashing (`realPath:size:mtime_ns:dirty`), vectorized NumPy transforms, `UsdGeom.Subset` per-face material bindings, `missing_coverage` refusal, and double coordinate-frame transform guard.
+   - 4-tier auto-cascade raycaster (`embree` -> `hou_cpp` -> `numpy_bvh` -> `python_bvh`) with `raycast_batch`, BVH-pruned `closest_surface_distance` & `slice_plane`, LRU caching, native Karma `husk` multi-AOV harness + GGX PBR fallback (`Beauty`, `Clay`, `Albedo`, `DirectLight`, `Specular`, `Roughness`, `Metallic`, `depth.Z`, `P`, `N`, `Emission`, `PrimID`, `InstanceID`, `MaterialID`, `SubsetID`, `FaceID`), `pick_viewport_pixel(x, y)` with `geom_subset` & `material_source` & `material_summary`, Umeyama/Kabsch 3D similarity registration, volumetric + raycast protected-region invariants, full-width pedestrian corridor checks, and causal Finding Schema v1.0 reporting (including explicit `benchmark_render` mode).
 4. **Modern Houdini 21/22 Pillars (`houdinilens_modern.py`)**
-   - Solaris OpenUSD composition arc debugging (`inspect_usd_composition`) and protected-prim-checked reversible `.usda` overlay sublayers (`author_usd_overlay_layer`).
+   - Solaris OpenUSD composition arc debugging (`inspect_usd_composition`), OpenUSD-valid hierarchical `.usda` overlay sublayers (`author_usd_overlay_layer` validated structurally + via `pxr.Sdf.Layer.ImportFromString` & `FindOrOpen`), and MaterialX / UsdPreviewSurface / Karma graph inspection (`inspect_material_network`).
    - Copernicus 2D/3D GPU COP network inspection and PBR layer validation (albedo energy range, tangent-space normal unit/Z checks, NaN/Inf, flat-buffer detection).
    - Packed APEX rig graph inspection, port-type-checked atomic patching with rollback, and pose deformation evaluation.
    - PDG / TOPs inspection and cooperative execution diagnostics.
@@ -28,3 +28,12 @@ HoudiniLens **v3.0.0** (protocol version **4**) completes all 6 v3.0 architectur
    - Temporal motion-strip contact-sheet rendering with frozen-simulation detection.
 6. **Local HDA & Reusable Recipe Catalog (`houdinilens_recipes.py`)**
    - 8 built-in H21/H22 procedural recipes, `$HOUDINI_PATH/otls` + `hou.hda` indexing, weighted keyword search, normalized JSON recipe saving, and transactional recipe instantiation.
+
+## What's New in v3.1.0 (Pass 9I Production Fixes)
+
+- **Valid Hierarchical `.usda` Overlays:** Nested `over`/`def` blocks with identifier validation, `prepend apiSchemas = ["MaterialBindingAPI"]`, `bind_subset_material`, `define_prim`, `set_shader_input`, `connect_shader_input`, `connect_output`, `asset` & `color3f` type inference, column-vector to USD row-vector `matrix4d` transpose, and mandatory `pxr.Sdf` validation before/after writing.
+- **`UsdGeom.Subset` & Native Instance Proxy Attribution:** Stage traversal walks `Usd.TraverseInstanceProxies()`, extracts per-face `materialBind` subsets, and populates `material_path`, `geom_subset`, `material_source`, `SubsetID`, and `material_summary` across both `pick_viewport_pixel` and `render_inspection_passes`.
+- **MaterialX Graph Inspection (`inspect_material_network`):** Extracts shader graphs, connected textures, disk existence (incl. `<UDIM>` -> `1001`), mean RGB fallback sampling for `.png`/`.exr`, and canonical `pbr_summary` directly or via `(prim_path, face_id)`.
+- **Native Karma (`husk`) Inspection AOVs + GGX PBR Diagnostic:** `render_inspection_passes(..., renderer="auto"|"karma"|"diagnostic", samples=16, karma_engine="auto"|"xpu"|"cpu")` executes a validated hierarchical `.usda` render harness with `husk` and fuses Karma shading with subset-aware IDs, falling back cleanly to GGX/Schlick/coat/transmission PBR shading.
+- **District-Scale 4-Tier Acceleration:** Auto-cascades `embree` (`embreex`/`pyembree` + `numpy`) -> `hou_cpp` (`hou.Geometry.intersect`) -> `numpy_bvh` -> `python_bvh` (flat stdlib `array`), paired with C++ `UsdGeom.BBoxCache` pre-culling across `extract_composed_stage`, `pick_viewport_pixel`, `verify_scene_invariants`, `inspect_pedestrian_routes`, and `extract_scene_section`.
+- **Verified Walk-Frame Sidecar Provenance & Benchmark Mode:** Adds PNG `tEXt` explicit capture-date parsing, `sources.csv` glob rules, auto-loaded `frames_manifest.json`/`manifest.json`/`<stem>.json` sidecars, `parent_capture_date`, and explicit `kind="benchmark_render"` discrepancy mode while never treating `published` date as `capture` date.

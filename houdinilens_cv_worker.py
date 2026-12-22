@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fnmatch
 import hashlib
 import json
 import os
@@ -182,12 +183,40 @@ def parse_image_header_and_exif(path: str) -> Dict[str, Any]:
         info["decode_error"] = "file_too_small"
         return info
 
-    # PNG
+    # PNG (dimensions + explicit tEXt capture metadata chunks before IDAT)
     if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
         w, h = struct.unpack_from(">II", data, 16)
         info["width"] = int(w)
         info["height"] = int(h)
         info["format"] = "png"
+        pos = 8
+        capture_keys = {
+            "datetimeoriginal",
+            "exif:datetimeoriginal",
+            "houdinilens:capture_date",
+            "capture_date",
+        }
+        while pos + 8 <= len(data):
+            clen = struct.unpack_from(">I", data, pos)[0]
+            ctype = data[pos + 4:pos + 8]
+            cdata_start = pos + 8
+            cdata_end = cdata_start + clen
+            if ctype == b"IDAT" or ctype == b"IEND" or cdata_end > len(data):
+                break
+            if ctype == b"tEXt":
+                raw_text = data[cdata_start:cdata_end]
+                if b"\x00" in raw_text:
+                    k_b, v_b = raw_text.split(b"\x00", 1)
+                    key = k_b.decode("latin-1", errors="ignore").strip()
+                    val = v_b.decode("utf-8", errors="ignore").strip()
+                    if key:
+                        info["exif"][key] = val
+                    if key.lower() in capture_keys and not info["capture_date"]:
+                        norm = _normalize_exif_date(val)
+                        if norm:
+                            info["capture_date"] = norm
+                            info["capture_date_source"] = "png_text_metadata"
+            pos = cdata_end + 4  # skip CRC
         return info
 
     # JPEG
@@ -217,7 +246,10 @@ def parse_image_header_and_exif(path: str) -> Dict[str, Any]:
                 exif = _parse_tiff_exif(data[seg_start + 6:seg_end])
                 info["exif"].update(exif)
                 orig = exif.get("datetime_original") or exif.get("datetime_digitized")
-                info["capture_date"] = _normalize_exif_date(orig)
+                norm = _normalize_exif_date(orig)
+                if norm:
+                    info["capture_date"] = norm
+                    info["capture_date_source"] = "exif_original"
             elif marker in (0xC0, 0xC1, 0xC2) and seg_start + 5 <= seg_end:
                 h, w = struct.unpack_from(">HH", data, seg_start + 1)
                 info["width"] = int(w)
@@ -255,7 +287,10 @@ def parse_image_header_and_exif(path: str) -> Dict[str, Any]:
         info["format"] = "tiff"
         exif = _parse_tiff_exif(data)
         info["exif"] = exif
-        info["capture_date"] = _normalize_exif_date(exif.get("datetime_original"))
+        norm = _normalize_exif_date(exif.get("datetime_original"))
+        if norm:
+            info["capture_date"] = norm
+            info["capture_date_source"] = "exif_original"
         return info
 
     ext = os.path.splitext(path)[1].lower()
@@ -298,6 +333,10 @@ def evaluate_temporal_policy(
     published_raw = record.get("published_date") or record.get("published")
     valid_from_raw = record.get("valid_from")
     state = str(record.get("construction_state") or "built").strip().lower()
+    cap_d = _parse_iso_date(capture_raw)
+    raw_src = str(record.get("capture_date_source") or "").strip()
+    cap_src = raw_src if raw_src else ("verified_record" if cap_d is not None else "none")
+
     if record.get("conflicting_landmark") or record.get("metadata_conflict"):
         return {
             "temporal_status": "review",
@@ -305,6 +344,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": "conflicting_landmark_or_metadata",
             "capture_date": _normalize_exif_date(capture_raw),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
         }
 
@@ -315,6 +355,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": "visible_construction_state",
             "capture_date": _normalize_exif_date(capture_raw),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
         }
     if state not in {"built", "completed"}:
@@ -324,10 +365,10 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": f"uncertain_construction_state:{state}",
             "capture_date": _normalize_exif_date(capture_raw),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
         }
 
-    cap_d = _parse_iso_date(capture_raw)
     if capture_raw and cap_d is None:
         return {
             "temporal_status": "review",
@@ -335,6 +376,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": f"invalid_capture_date:{capture_raw}",
             "capture_date": None,
+            "capture_date_source": "none",
             "published_date_used_as_capture": False,
         }
 
@@ -346,6 +388,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": f"capture_before_valid_from:{cap_d.isoformat()}<{valid_from_d.isoformat()}",
             "capture_date": cap_d.isoformat(),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
         }
 
@@ -357,6 +400,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": reason,
             "capture_date": None,
+            "capture_date_source": "none",
             "published_date": _normalize_exif_date(published_raw),
             "published_date_used_as_capture": False,
         }
@@ -369,6 +413,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": False,
             "reason": f"capture_date_in_future:{cap_d.isoformat()}",
             "capture_date": cap_d.isoformat(),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
         }
     if age_days <= int(max_age_days):
@@ -378,6 +423,7 @@ def evaluate_temporal_policy(
             "appearance_allowed": True,
             "age_days": age_days,
             "capture_date": cap_d.isoformat(),
+            "capture_date_source": cap_src,
             "published_date_used_as_capture": False,
             "reason": "verified_capture_within_window",
         }
@@ -387,25 +433,95 @@ def evaluate_temporal_policy(
         "appearance_allowed": False,
         "age_days": age_days,
         "capture_date": cap_d.isoformat(),
+        "capture_date_source": cap_src,
         "published_date_used_as_capture": False,
         "reason": f"capture_older_than_{max_age_days}_days",
     }
+
+
+def _load_sidecar_manifest_entries(
+    manifest_path: Path,
+    root: Path,
+    per_rel: Dict[str, Dict[str, Any]],
+    dir_defaults: Dict[str, Dict[str, Any]],
+) -> None:
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+
+    try:
+        base_rel = manifest_path.parent.relative_to(root).as_posix()
+    except ValueError:
+        base_rel = "."
+
+    def _cap_of(obj: Dict[str, Any]) -> Optional[str]:
+        return obj.get("capture_date") or obj.get("capture") or obj.get("recorded_at") or None
+
+    batch_cap = _cap_of(data)
+    if batch_cap or data.get("valid_from") or data.get("construction_state"):
+        dir_defaults[base_rel] = {
+            "capture_date": str(batch_cap) if batch_cap else None,
+            "capture_date_source": str(data.get("capture_date_source") or "sidecar_manifest"),
+            "valid_from": data.get("valid_from"),
+            "construction_state": data.get("construction_state"),
+            "site": data.get("site"),
+            "source": data.get("source"),
+        }
+
+    # Support {"frames": [...]} (frames_manifest.json) and {"files": {...}} mappings.
+    frames_list = data.get("frames")
+    if isinstance(frames_list, list):
+        for entry in frames_list:
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("file") or entry.get("rel_path") or "").strip().replace("\\", "/")
+            if not fname:
+                continue
+            rel = fname if base_rel == "." else f"{base_rel}/{fname}"
+            per_rel[rel] = {
+                "capture_date": str(_cap_of(entry) or batch_cap) if (_cap_of(entry) or batch_cap) else None,
+                "capture_date_source": str(entry.get("capture_date_source") or data.get("capture_date_source") or "sidecar_manifest"),
+                "valid_from": entry.get("valid_from") or data.get("valid_from"),
+                "construction_state": entry.get("construction_state") or data.get("construction_state"),
+                "sha256": entry.get("sha256"),
+            }
+    files_map = data.get("files")
+    if isinstance(files_map, dict):
+        for fname, entry in files_map.items():
+            if not isinstance(entry, dict):
+                continue
+            norm_f = str(fname).strip().replace("\\", "/")
+            rel = norm_f if (base_rel == "." or "/" in norm_f) else f"{base_rel}/{norm_f}"
+            cap_v = _cap_of(entry) or batch_cap
+            per_rel[rel] = {
+                "capture_date": str(cap_v) if cap_v else None,
+                "capture_date_source": str(entry.get("capture_date_source") or data.get("capture_date_source") or "sidecar_manifest"),
+                "valid_from": entry.get("valid_from") or data.get("valid_from"),
+                "construction_state": entry.get("construction_state") or data.get("construction_state"),
+                "sha256": entry.get("sha256"),
+            }
 
 
 def inventory_reference_images(
     photo_root: str,
     *,
     sources_csv: Optional[str] = None,
+    sidecar_json: Optional[str] = None,
+    parent_capture_date: Optional[str] = None,
     study_date: Optional[str] = None,
     max_age_days: int = 730,
 ) -> Dict[str, Any]:
-    """Recursively inventory reference images with SHA-256 digests, EXIF, and temporal gates."""
+    """Recursively inventory reference images with SHA-256 digests, EXIF/PNG/sidecar provenance, and temporal gates."""
     root = Path(photo_root)
     if not root.exists():
         raise FileNotFoundError(f"photo_root not found: {photo_root}")
 
     csv_path = Path(sources_csv) if sources_csv else (root / "sources.csv")
     catalog: Dict[str, Dict[str, str]] = {}
+    catalog_globs: List[Tuple[str, Dict[str, str]]] = []
     catalog_errors: List[Dict[str, Any]] = []
     if csv_path.is_file():
         with open(csv_path, "r", encoding="utf-8", newline="") as fh:
@@ -415,7 +531,63 @@ def inventory_reference_images(
                 if not rel:
                     catalog_errors.append({"row": row_num, "error": "missing_file_column"})
                     continue
-                catalog[rel] = {k: str(v or "").strip() for k, v in row.items() if k is not None}
+                row_clean = {k: str(v or "").strip() for k, v in row.items() if k is not None}
+                if any(ch in rel for ch in ("*", "?", "[")) or rel.endswith("/"):
+                    pat = f"{rel}*" if rel.endswith("/") else rel
+                    catalog_globs.append((pat, row_clean))
+                else:
+                    catalog[rel] = row_clean
+
+    sidecar_per_rel: Dict[str, Dict[str, Any]] = {}
+    sidecar_dir_defaults: Dict[str, Dict[str, Any]] = {}
+    if sidecar_json and Path(sidecar_json).is_file():
+        _load_sidecar_manifest_entries(Path(sidecar_json), root, sidecar_per_rel, sidecar_dir_defaults)
+    for m_name in ("frames_manifest.json", "manifest.json"):
+        for m_path in sorted(root.rglob(m_name)):
+            if m_path.is_file():
+                _load_sidecar_manifest_entries(m_path, root, sidecar_per_rel, sidecar_dir_defaults)
+
+    def _lookup_catalog(rel_path: str) -> Dict[str, str]:
+        if rel_path in catalog:
+            return catalog[rel_path]
+        for pat, row_data in catalog_globs:
+            if fnmatch.fnmatch(rel_path, pat):
+                return row_data
+        return {}
+
+    def _lookup_sidecar(img_path: Path, rel_path: str) -> Dict[str, Any]:
+        # 1. Exact per-file sidecar entry in manifest
+        if rel_path in sidecar_per_rel:
+            return dict(sidecar_per_rel[rel_path])
+        # 2. Per-image <stem>.json sidecar next to image
+        stem_json = img_path.with_suffix(".json")
+        if stem_json.is_file():
+            try:
+                raw_s = json.loads(stem_json.read_text(encoding="utf-8"))
+                if isinstance(raw_s, dict):
+                    cap_v = raw_s.get("capture_date") or raw_s.get("capture") or raw_s.get("recorded_at")
+                    return {
+                        "capture_date": str(cap_v) if cap_v else None,
+                        "capture_date_source": str(raw_s.get("capture_date_source") or "sidecar_manifest"),
+                        "valid_from": raw_s.get("valid_from"),
+                        "construction_state": raw_s.get("construction_state"),
+                        "sha256": raw_s.get("sha256"),
+                    }
+            except Exception:
+                pass
+        # 3. Nearest ancestor directory manifest batch default
+        cur_parent = img_path.parent
+        while True:
+            try:
+                d_rel = cur_parent.relative_to(root).as_posix()
+            except ValueError:
+                break
+            if d_rel in sidecar_dir_defaults:
+                return dict(sidecar_dir_defaults[d_rel])
+            if cur_parent == root:
+                break
+            cur_parent = cur_parent.parent
+        return {}
 
     records: List[Dict[str, Any]] = []
     excluded: List[Dict[str, Any]] = []
@@ -433,11 +605,12 @@ def inventory_reference_images(
         seen_rel.add(rel)
         digest = sha256_file(str(path))
         header = parse_image_header_and_exif(str(path))
-        meta = catalog.get(rel, {})
+        meta = _lookup_catalog(rel)
+        sidecar = _lookup_sidecar(path, rel)
 
-        expected_sha = meta.get("sha256")
-        if expected_sha and expected_sha.lower() != digest.lower():
-            digest_mismatches.append({"file": rel, "expected": expected_sha, "actual": digest})
+        expected_sha = meta.get("sha256") or sidecar.get("sha256")
+        if expected_sha and str(expected_sha).lower() != digest.lower():
+            digest_mismatches.append({"file": rel, "expected": str(expected_sha), "actual": digest})
 
         if header.get("decode_error"):
             decode_errors.append({"file": rel, "error": header["decode_error"]})
@@ -447,25 +620,42 @@ def inventory_reference_images(
             excluded.append({"file": rel, "sha256": digest, "reason": "drawing_excluded_from_photo_analysis"})
             continue
 
-        capture_date = meta.get("capture") or header.get("capture_date")
+        # Capture-date precedence (NEVER uses published_date!):
+        # sources_csv -> sidecar_manifest -> exif_original / png_text_metadata -> parent_capture_date -> none
+        capture_date: Optional[str] = None
+        capture_date_source = "none"
+        if meta.get("capture"):
+            capture_date = meta["capture"]
+            capture_date_source = "sources_csv"
+        elif sidecar.get("capture_date"):
+            capture_date = str(sidecar["capture_date"])
+            capture_date_source = str(sidecar.get("capture_date_source") or "sidecar_manifest")
+        elif header.get("capture_date"):
+            capture_date = header["capture_date"]
+            capture_date_source = str(header.get("capture_date_source") or "exif_original")
+        elif parent_capture_date:
+            capture_date = str(parent_capture_date)
+            capture_date_source = "parent_video_metadata"
+
         rec: Dict[str, Any] = {
             "file": rel,
             "path": str(path),
             "sha256": digest,
             "size_bytes": path.stat().st_size,
-            "site": meta.get("site") or (rel.split("/", 1)[0] if "/" in rel else "default"),
+            "site": meta.get("site") or sidecar.get("site") or (rel.split("/", 1)[0] if "/" in rel else "default"),
             "view_id": meta.get("view_id") or None,
             "location": meta.get("location") or None,
             "kind": kind,
-            "source": meta.get("source") or None,
+            "source": meta.get("source") or sidecar.get("source") or None,
             "width": header.get("width"),
             "height": header.get("height"),
             "format": header.get("format"),
             "exif": header.get("exif") or {},
             "capture_date": capture_date,
+            "capture_date_source": capture_date_source,
             "published_date": meta.get("published") or None,
-            "valid_from": meta.get("valid_from") or None,
-            "construction_state": meta.get("construction_state") or "built",
+            "valid_from": meta.get("valid_from") or sidecar.get("valid_from") or None,
+            "construction_state": meta.get("construction_state") or sidecar.get("construction_state") or "built",
         }
         temporal = evaluate_temporal_policy(rec, study_date=study_date, max_age_days=max_age_days)
         rec.update(temporal)
@@ -501,8 +691,11 @@ def extract_video_frames(
     fps: Optional[float] = None,
     every_n: int = 1,
     provenance: Optional[str] = None,
+    capture_date: Optional[str] = None,
+    valid_from: Optional[str] = None,
+    construction_state: str = "built",
 ) -> Dict[str, Any]:
-    """Exhaustively archive video frames via FFmpeg or index an existing frame directory."""
+    """Exhaustively archive video frames via FFmpeg or index an existing frame directory with verified capture metadata."""
     src = Path(video_path_or_dir)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -536,6 +729,10 @@ def extract_video_frames(
     else:
         frame_root = src
 
+    norm_cap = _normalize_exif_date(capture_date) if capture_date else None
+    cap_source = "parent_video_metadata" if norm_cap else "none"
+    norm_vf = _normalize_exif_date(valid_from) if valid_from else None
+
     frames: List[Dict[str, Any]] = []
     step_s = (1.0 / float(fps)) if fps else (float(every_n) / 30.0)
     for idx, fpath in enumerate(sorted(p for p in frame_root.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS)):
@@ -549,6 +746,10 @@ def extract_video_frames(
             "height": hdr.get("height"),
             "sha256": sha256_file(str(fpath)),
             "provenance": str(provenance or "archived"),
+            "capture_date": norm_cap,
+            "capture_date_source": cap_source,
+            "valid_from": norm_vf,
+            "construction_state": str(construction_state or "built"),
         })
 
     manifest = {
@@ -556,6 +757,10 @@ def extract_video_frames(
         "output_dir": str(out),
         "frame_count": len(frames),
         "provenance": str(provenance or "archived"),
+        "capture_date": norm_cap,
+        "capture_date_source": cap_source,
+        "valid_from": norm_vf,
+        "construction_state": str(construction_state or "built"),
         "frames": frames,
     }
     manifest_path = out / "frames_manifest.json"

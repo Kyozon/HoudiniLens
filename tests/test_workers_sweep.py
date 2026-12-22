@@ -214,8 +214,8 @@ class WorkersAndSweepTests(unittest.TestCase):
         self.runners.append(runner)
         resp = send_framed_rpc("127.0.0.1", srv.port, "get_session_capabilities", {})
         self.assertEqual(resp["status"], "success")
-        self.assertEqual(resp["result"]["extension_version"], [3, 0, 0])
-        self.assertEqual(resp["result"]["protocol_version"], 4)
+        self.assertEqual(resp["result"]["extension_version"], [3, 1, 0])
+        self.assertEqual(resp["result"]["protocol_version"], 5)
 
     def test_bridge_sweep_variants_contact_sheet_returns_native_mcp_image(self):
         import base64

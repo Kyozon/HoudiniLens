@@ -1,10 +1,10 @@
-# HoudiniLens v3.0.0 — Agent Operating Playbook
+# HoudiniLens v3.1.0 — Agent Operating Playbook
 
-This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.0.0** (protocol version **4**) safely and efficiently. Keep all workflows grounded in the live Houdini/Solaris session as the single source of truth.
+This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.1.0** (protocol version **5**) safely and efficiently. Keep all workflows grounded in the live Houdini/Solaris session as the single source of truth.
 
 ---
 
-## 1. One-Time Upgrade (`v2.0` -> `v3.0.0`) & Connection Setup
+## 1. One-Time Upgrade (`v3.0` -> `v3.1.0`) & Connection Setup
 
 ### 1.1 Pull and sync the environment
 Inside your local `HoudiniLens` checkout:
@@ -14,25 +14,27 @@ git pull origin main
 uv sync
 uv run houdinilens doctor --json
 uv run houdinilens-cv-worker --self-test
+# Optional (recommended for 20M+ face districts): install Intel Embree bindings into Houdini's hython Python
+hython -m pip install embreex
 ```
 
 Confirm:
-- `houdinilens_version` is `"3.0.0"`.
+- `houdinilens_version` is `"3.1.0"`.
 - `mcp_package_installed` is `true`.
 - Inspect `hardware.houdini_binaries` (`hfs`, `hython`, `husk`, `hoiiotool`) and `hardware.budget_gui_active` / `hardware.budget_headless_only` (`recommended_hython_workers`, `recommended_threads_per_worker`, `recommended_karma_engine`).
 
 ### 1.2 Restart or hot-reload the warm Houdini server (do NOT spawn cold `hython -c`)
-- **Live Houdini GUI (already open on v2.0):** Run `start_houdinilens_in_houdini.py` via the HoudiniLens shelf tool to hot-reload `v3.0.0` in-place. Existing `_protected_manifests`, `_live_events`, `_live_event_cursor`, idempotency ledgers, and completed job snapshots are preserved across reload.
-- **Persistent headless primary (no GUI open):** Stop any old v2.0 daemon and launch one persistent Qt-free v3.0.0 server:
+- **Live Houdini GUI (already open on v2.0/v3.0):** Run `start_houdinilens_in_houdini.py` via the HoudiniLens shelf tool to hot-reload `v3.1.0` in-place. Existing `_protected_manifests`, `_live_events`, `_live_event_cursor`, idempotency ledgers, and completed job snapshots are preserved across reload.
+- **Persistent headless primary (no GUI open):** Stop any old v3.0 daemon and launch one persistent Qt-free v3.1.0 server:
   ```bash
   hython /path/to/HoudiniLens/houdinilens_workers.py --port 9877 --kind headless_primary
   ```
 - **Verify live handshake:** Call `get_session_capabilities()` and assert:
-  - `extension_version == [3, 0, 0]`
-  - `protocol_version == 4`
+  - `extension_version == [3, 1, 0]`
+  - `protocol_version == 5`
 
 ### 1.3 Choose MCP transport & tool mode
-- **`stdio` (`compact` recommended — 27 core tools + on-demand discovery across all 115 tools):**
+- **`stdio` (`compact` recommended — 27 core tools + on-demand discovery across all 110 non-OPUS tools):**
   ```bash
   uv run houdinilens generate-config --client claude-code --tool-mode compact
   ```

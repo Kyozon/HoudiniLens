@@ -62,7 +62,7 @@ def build_doctor_report(port: int = 9877) -> Dict[str, Any]:
     except ImportError:
         mcp_installed = False
     return {
-        "houdinilens_version": "3.0.0",
+        "houdinilens_version": "3.1.0",
         "repo_root": str(REPO_ROOT),
         "python": sys.version.split()[0],
         "mcp_package_installed": mcp_installed,

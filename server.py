@@ -90,9 +90,9 @@ except ImportError:
 print("HoudiniMCPRender module loaded successfully.")
 
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (3, 0, 0)
-EXTENSION_DESCRIPTION = "Co-edit, validate, profile, calibrate, and visually review live SideFX Houdini sessions via MCP v3.0"
-PROTOCOL_VERSION = 4
+EXTENSION_VERSION = (3, 1, 0)
+EXTENSION_DESCRIPTION = "Co-edit, validate, profile, calibrate, Karma-inspect, and visually review live SideFX Houdini sessions via MCP v3.1"
+PROTOCOL_VERSION = 5
 
 
 class HoudiniMCPServer(
@@ -679,6 +679,7 @@ class HoudiniMCPServer(
             # v3.0 Pillar 4: Solaris composition, Copernicus, APEX, TOPs
             "inspect_usd_composition": self.inspect_usd_composition,
             "author_usd_overlay_layer": self.author_usd_overlay_layer,
+            "inspect_material_network": self.inspect_material_network,
             "inspect_copernicus_network": self.inspect_copernicus_network,
             "validate_copernicus_layer": self.validate_copernicus_layer,
             "inspect_apex_graph": self.inspect_apex_graph,

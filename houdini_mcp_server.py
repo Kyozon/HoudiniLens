@@ -2303,12 +2303,21 @@ def inventory_reference_images(
     ctx: Context,
     photo_root: str,
     sources_csv: str = None,
+    sidecar_json: str = None,
+    parent_capture_date: str = None,
     study_date: str = None,
     max_age_days: int = 730,
 ) -> dict:
-    """Recursively inventory reference photographs with SHA-256 hashes, EXIF metadata, and temporal quarantine policy."""
+    """Recursively inventory reference photos/walk frames with SHA-256 hashes, EXIF/PNG/sidecar provenance, and temporal quarantine policy."""
     try:
-        return success(_local_inventory_refs(photo_root, sources_csv=sources_csv, study_date=study_date, max_age_days=max_age_days))
+        return success(_local_inventory_refs(
+            photo_root,
+            sources_csv=sources_csv,
+            sidecar_json=sidecar_json,
+            parent_capture_date=parent_capture_date,
+            study_date=study_date,
+            max_age_days=max_age_days,
+        ))
     except Exception as exc:
         return failure("inventory_failed", str(exc), origin="mcp.cv.inventory")
 
@@ -2321,10 +2330,22 @@ def extract_video_frames(
     fps: float = None,
     every_n: int = 1,
     provenance: str = None,
+    capture_date: str = None,
+    valid_from: str = None,
+    construction_state: str = "built",
 ) -> dict:
-    """Exhaustively extract or index video frames with monotonic timestamps, dimensions, and SHA-256 manifests."""
+    """Exhaustively extract or index video frames with monotonic timestamps, dimensions, SHA-256, and verified capture_date manifest."""
     try:
-        res = _local_extract_video_frames(video_path_or_dir, output_dir, fps=fps, every_n=every_n, provenance=provenance)
+        res = _local_extract_video_frames(
+            video_path_or_dir,
+            output_dir,
+            fps=fps,
+            every_n=every_n,
+            provenance=provenance,
+            capture_date=capture_date,
+            valid_from=valid_from,
+            construction_state=construction_state,
+        )
         return res if isinstance(res, dict) and res.get("status") == "error" else success(res)
     except Exception as exc:
         return failure("extract_frames_failed", str(exc), origin="mcp.cv.extract_video_frames")
@@ -2463,8 +2484,11 @@ def render_inspection_passes(
     height: int = 72,
     output_dir: str = None,
     prim_patterns: list[str] = None,
+    renderer: str = "auto",
+    samples: int = 16,
+    karma_engine: str = "auto",
 ) -> dict:
-    """Render synchronized linear multi-channel EXR AOVs (Beauty/Clay/Albedo/Depth/P/N/IDs) and revision-pinned lookup table."""
+    """Render synchronized linear multi-channel EXR AOVs (Karma or GGX PBR diagnostic + Beauty/Clay/Albedo/Specular/Roughness/Metallic/Depth/P/N/PrimID/InstanceID/MaterialID/SubsetID/FaceID) and lookup table."""
     return _send_houdini("render_inspection_passes", {
         "lop_path": lop_path,
         "camera_path": camera_path,
@@ -2472,6 +2496,9 @@ def render_inspection_passes(
         "height": height,
         "output_dir": output_dir,
         "prim_patterns": prim_patterns,
+        "renderer": renderer,
+        "samples": samples,
+        "karma_engine": karma_engine,
     }, timeout=180.0)
 
 
@@ -2484,8 +2511,10 @@ def pick_viewport_pixel(
     camera_path: str = None,
     inspection_exr_path: str = None,
     id_lookup_table: dict = None,
+    width: int = None,
+    height: int = None,
 ) -> dict:
-    """Map pixel (x, y) to exact world position, normal, USD prim path, instance, material, and original face_id."""
+    """Map pixel (x, y) to world position, normal, USD prim, instance, subset-resolved material, material_source, PBR summary, and face_id."""
     return _send_houdini("pick_viewport_pixel", {
         "x": x,
         "y": y,
@@ -2493,6 +2522,8 @@ def pick_viewport_pixel(
         "camera_path": camera_path,
         "inspection_exr_path": inspection_exr_path,
         "id_lookup_table": id_lookup_table,
+        "width": width,
+        "height": height,
     })
 
 
@@ -2740,7 +2771,7 @@ def author_usd_overlay_layer(
     authorization: dict = None,
     undo_label: str = "HoudiniLens: USD Overlay",
 ) -> dict:
-    """Write a reversible .usda overlay sublayer respecting protected-geometry locks."""
+    """Write a validated reversible .usda overlay sublayer respecting protected-geometry locks."""
     return _send_houdini("author_usd_overlay_layer", {
         "lop_path": lop_path,
         "layer_save_path": layer_save_path,
@@ -2748,6 +2779,25 @@ def author_usd_overlay_layer(
         "attach_sublayer": attach_sublayer,
         "authorization": authorization,
         "undo_label": undo_label,
+    })
+
+
+@mcp.tool()
+def inspect_material_network(
+    ctx: Context,
+    lop_path: str,
+    material_path: str = None,
+    prim_path: str = None,
+    face_id: int = None,
+    time_code: float = None,
+) -> dict:
+    """Inspect a USD MaterialX / UsdPreviewSurface / Karma shader graph directly or resolved via (prim_path, face_id) GeomSubset binding."""
+    return _send_houdini("inspect_material_network", {
+        "lop_path": lop_path,
+        "material_path": material_path,
+        "prim_path": prim_path,
+        "face_id": face_id,
+        "time_code": time_code,
     })
 
 
@@ -3199,6 +3249,7 @@ _TOOLSET_ASSIGNMENTS: List[tuple[str, str, str, bool, bool]] = [
     ("inspect_solaris_stage", "solaris", "read", False, True),
     ("inspect_usd_composition", "solaris", "read", False, True),
     ("author_usd_overlay_layer", "solaris", "write", False, False),
+    ("inspect_material_network", "solaris", "read", False, True),
     ("set_material_parameters", "solaris", "write", False, False),
     ("connect_vop_named", "solaris", "write", False, True),
     ("render_solaris_preview", "solaris", "execute", False, True),
@@ -3366,8 +3417,8 @@ def build_http_asgi_app():
         return JSONResponse({
             "status": "ok",
             "name": "HoudiniLens",
-            "version": "3.0.0",
-            "protocol_version": 4,
+            "version": "3.1.0",
+            "protocol_version": 5,
             "tool_mode": _TOOL_MODE,
             "exposed_tool_count": len(mcp._tool_manager.list_tools()),
         })
@@ -3395,7 +3446,7 @@ def build_http_asgi_app():
                 result = {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "HoudiniLens", "version": "3.0.0"},
+                    "serverInfo": {"name": "HoudiniLens", "version": "3.1.0"},
                 }
             elif method == "ping":
                 result = {}

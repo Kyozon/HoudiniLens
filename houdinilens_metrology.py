@@ -24,15 +24,24 @@ architecture and acceptance contract of the Astra reality-inspection handoff:
 
 from __future__ import annotations
 
+import array
+from collections import OrderedDict
 import fnmatch
 import hashlib
 import json
 import math
 import os
+import shutil
+import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover
+    _np = None  # type: ignore
 
 try:
     import hou  # type: ignore
@@ -53,6 +62,12 @@ try:
         read_exr_channels,
         write_exr_channels,
     )
+    from .houdinilens_modern import (
+        _default_pbr_summary,
+        _render_usda_overlay,
+        extract_usd_material_network,
+        validate_usda_syntax,
+    )
     from .houdinilens_vision import write_png_rgba
 except ImportError:
     from houdinilens_contracts import failure
@@ -67,6 +82,12 @@ except ImportError:
         UINT,
         read_exr_channels,
         write_exr_channels,
+    )
+    from houdinilens_modern import (
+        _default_pbr_summary,
+        _render_usda_overlay,
+        extract_usd_material_network,
+        validate_usda_syntax,
     )
     from houdinilens_vision import write_png_rgba
 
@@ -314,6 +335,10 @@ def camera_calibration_fingerprint(cam: Dict[str, Any]) -> str:
 # Pure-Python AABB BVH Raycaster & Plane Slicer
 # ---------------------------------------------------------------------------
 
+_MAT_SOURCE_CODES = ("unbound", "inherited", "mesh_binding", "geom_subset")
+_MAT_SOURCE_TO_CODE = {name: i for i, name in enumerate(_MAT_SOURCE_CODES)}
+
+
 @dataclass
 class _Tri:
     index: int
@@ -328,23 +353,35 @@ class _Tri:
     instance_path: str
     face_id: int
     material_path: str
+    geom_subset: str
+    material_source: str
     albedo: Vec3
     emission: Vec3
     prim_id: int
     instance_id: int
     material_id: int
+    subset_id: int
     is_lettering: bool = False
 
 
 class _BVHNode:
-    __slots__ = ("bmin", "bmax", "left", "right", "tris")
+    __slots__ = ("bmin", "bmax", "left", "right", "start", "end")
 
-    def __init__(self, bmin: Vec3, bmax: Vec3, left: Optional["_BVHNode"] = None, right: Optional["_BVHNode"] = None, tris: Optional[List[_Tri]] = None):
+    def __init__(
+        self,
+        bmin: Vec3,
+        bmax: Vec3,
+        left: Optional["_BVHNode"] = None,
+        right: Optional["_BVHNode"] = None,
+        start: int = 0,
+        end: int = 0,
+    ):
         self.bmin = bmin
         self.bmax = bmax
         self.left = left
         self.right = right
-        self.tris = tris
+        self.start = start
+        self.end = end
 
 
 def _aabb_hit(bmin: Vec3, bmax: Vec3, origin: Vec3, inv_dir: Vec3, max_t: float) -> bool:
@@ -364,27 +401,25 @@ def _aabb_hit(bmin: Vec3, bmax: Vec3, origin: Vec3, inv_dir: Vec3, max_t: float)
     return True
 
 
-def _tri_hit(tri: _Tri, origin: Vec3, direction: Vec3, max_t: float) -> Optional[Tuple[float, float, float]]:
-    """Möller-Trumbore ray-triangle intersection returning ``(t, u, v)``."""
-    e1 = _v_sub(tri.v1, tri.v0)
-    e2 = _v_sub(tri.v2, tri.v0)
-    h = _v_cross(direction, e2)
-    det = _v_dot(e1, h)
-    if -1e-9 < det < 1e-9:
-        return None
-    inv_det = 1.0 / det
-    s = _v_sub(origin, tri.v0)
-    u = inv_det * _v_dot(s, h)
-    if u < 0.0 or u > 1.0:
-        return None
-    q = _v_cross(s, e1)
-    v = inv_det * _v_dot(direction, q)
-    if v < 0.0 or u + v > 1.0:
-        return None
-    t = inv_det * _v_dot(e2, q)
-    if 1e-5 < t < max_t:
-        return (t, u, v)
-    return None
+def _aabb_min_dist2(bmin: Vec3, bmax: Vec3, pt: Vec3) -> float:
+    dx = max(bmin[0] - pt[0], 0.0, pt[0] - bmax[0])
+    dy = max(bmin[1] - pt[1], 0.0, pt[1] - bmax[1])
+    dz = max(bmin[2] - pt[2], 0.0, pt[2] - bmax[2])
+    return dx * dx + dy * dy + dz * dz
+
+
+def _aabb_straddles_plane(bmin: Vec3, bmax: Vec3, plane_origin: Vec3, plane_normal: Vec3, eps: float = 1e-6) -> bool:
+    nx, ny, nz = plane_normal
+    d0 = nx * plane_origin[0] + ny * plane_origin[1] + nz * plane_origin[2]
+    min_x = bmin[0] if nx >= 0.0 else bmax[0]
+    min_y = bmin[1] if ny >= 0.0 else bmax[1]
+    min_z = bmin[2] if nz >= 0.0 else bmax[2]
+    max_x = bmax[0] if nx >= 0.0 else bmin[0]
+    max_y = bmax[1] if ny >= 0.0 else bmin[1]
+    max_z = bmax[2] if nz >= 0.0 else bmin[2]
+    d_min = nx * min_x + ny * min_y + nz * min_z - d0
+    d_max = nx * max_x + ny * max_y + nz * max_z - d0
+    return d_min <= eps and d_max >= -eps
 
 
 def _aabb_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool:
@@ -395,106 +430,617 @@ def _aabb_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool:
     )
 
 
-class SceneRaycaster:
-    """Median-split AABB BVH raycaster over composed USD world triangles."""
+def _tri_hit_coords(
+    v0x: float, v0y: float, v0z: float,
+    e1x: float, e1y: float, e1z: float,
+    e2x: float, e2y: float, e2z: float,
+    ox: float, oy: float, oz: float,
+    dx: float, dy: float, dz: float,
+    max_t: float,
+) -> Optional[Tuple[float, float, float]]:
+    hx = dy * e2z - dz * e2y
+    hy = dz * e2x - dx * e2z
+    hz = dx * e2y - dy * e2x
+    det = e1x * hx + e1y * hy + e1z * hz
+    if -1e-9 < det < 1e-9:
+        return None
+    inv_det = 1.0 / det
+    sx = ox - v0x
+    sy = oy - v0y
+    sz = oz - v0z
+    u = inv_det * (sx * hx + sy * hy + sz * hz)
+    if u < 0.0 or u > 1.0:
+        return None
+    qx = sy * e1z - sz * e1y
+    qy = sz * e1x - sx * e1z
+    qz = sx * e1y - sy * e1x
+    v = inv_det * (dx * qx + dy * qy + dz * qz)
+    if v < 0.0 or u + v > 1.0:
+        return None
+    t = inv_det * (e2x * qx + e2y * qy + e2z * qz)
+    if 1e-5 < t < max_t:
+        return (t, u, v)
+    return None
 
-    def __init__(self, stage_data: Dict[str, Any]) -> None:
-        self.triangles: List[_Tri] = []
+
+def _evaluate_pbr_ggx(
+    pbr: Dict[str, Any],
+    normal: Vec3,
+    view_dir: Vec3,
+    light_dir: Vec3,
+    light_intensity: float,
+) -> Tuple[Vec3, Vec3, Vec3, Vec3]:
+    """Evaluate physically grounded GGX + Schlick Fresnel + coat + transmission shading.
+
+    Returns ``(beauty_rgb, diffuse_rgb, specular_rgb, emission_rgb)``.
+    """
+    alb_r, alb_g, alb_b = float(pbr["albedo"][0]), float(pbr["albedo"][1]), float(pbr["albedo"][2])
+    emi_r, emi_g, emi_b = float(pbr["emission"][0]), float(pbr["emission"][1]), float(pbr["emission"][2])
+    rough = max(0.04, min(1.0, float(pbr.get("roughness", 0.5))))
+    metal = max(0.0, min(1.0, float(pbr.get("metallic", 0.0))))
+    spec_w = max(0.0, float(pbr.get("specular_weight", 1.0)))
+    ior = max(1.0, float(pbr.get("ior", 1.5)))
+    trans = max(0.0, min(1.0, float(pbr.get("transmission", 0.0))))
+    coat = max(0.0, min(1.0, float(pbr.get("coat", 0.0))))
+    coat_rough = max(0.04, min(1.0, float(pbr.get("coat_roughness", 0.1))))
+
+    ndotl = max(0.0, _v_dot(normal, light_dir))
+    ndotv = max(1e-4, _v_dot(normal, view_dir))
+    half_v = _v_unit(_v_add(light_dir, view_dir))
+    ndoth = max(0.0, _v_dot(normal, half_v))
+    vdoth = max(0.0, _v_dot(view_dir, half_v))
+
+    f0_diel = ((ior - 1.0) / (ior + 1.0)) ** 2 * spec_w
+    f0_r = f0_diel * (1.0 - metal) + alb_r * metal
+    f0_g = f0_diel * (1.0 - metal) + alb_g * metal
+    f0_b = f0_diel * (1.0 - metal) + alb_b * metal
+
+    sch = (1.0 - vdoth) ** 5
+    fr = f0_r + (1.0 - f0_r) * sch
+    fg = f0_g + (1.0 - f0_g) * sch
+    fb = f0_b + (1.0 - f0_b) * sch
+
+    def _ggx_spec(r_val: float) -> float:
+        a = r_val * r_val
+        a2 = a * a
+        denom = (ndoth * ndoth) * (a2 - 1.0) + 1.0
+        ndf = a2 / max(1e-7, math.pi * denom * denom)
+        k = ((r_val + 1.0) ** 2) / 8.0
+        gv = ndotv / (ndotv * (1.0 - k) + k)
+        gl = ndotl / max(1e-5, ndotl * (1.0 - k) + k)
+        return (ndf * gv * gl) / max(1e-4, 4.0 * ndotv)
+
+    spec_lobe = _ggx_spec(rough) * ndotl * float(light_intensity)
+    spec_r = fr * spec_lobe
+    spec_g = fg * spec_lobe
+    spec_b = fb * spec_lobe
+
+    if coat > 0.0:
+        f_coat = 0.04 + 0.96 * sch
+        c_lobe = _ggx_spec(coat_rough) * ndotl * float(light_intensity) * coat * f_coat
+        spec_r += c_lobe
+        spec_g += c_lobe
+        spec_b += c_lobe
+
+    ambient = 0.16 * float(light_intensity)
+    # Ambient grazing sheen so smooth wet/glazing surfaces visibly reflect sky env energy.
+    env_sch = (1.0 - ndotv) ** 5
+    gloss = (1.0 - rough) ** 2
+    env_r = (f0_r + (1.0 - f0_r) * env_sch) * gloss * 0.25 * float(light_intensity)
+    env_g = (f0_g + (1.0 - f0_g) * env_sch) * gloss * 0.25 * float(light_intensity)
+    env_b = (f0_b + (1.0 - f0_b) * env_sch) * gloss * 0.25 * float(light_intensity)
+    spec_r += env_r
+    spec_g += env_g
+    spec_b += env_b
+
+    diff_scale = (1.0 - metal) * (1.0 - trans * 0.85)
+    diff_lit = (ambient + 0.84 * ndotl * float(light_intensity)) * diff_scale
+    diff_r = alb_r * diff_lit
+    diff_g = alb_g * diff_lit
+    diff_b = alb_b * diff_lit
+
+    br = diff_r + spec_r + emi_r
+    bg = diff_g + spec_g + emi_g
+    bb = diff_b + spec_b + emi_b
+    return (br, bg, bb), (diff_r, diff_g, diff_b), (spec_r, spec_g, spec_b), (emi_r, emi_g, emi_b)
+
+
+def _probe_embree_module():
+    """Return ``(kind, rtcore_scene, TriangleMesh)`` for ``embreex`` or ``pyembree`` if available."""
+    if _np is None:
+        return None
+    for pkg_name in ("embreex", "pyembree"):
+        try:
+            rtcs = __import__(f"{pkg_name}.rtcore_scene", fromlist=["EmbreeScene"])
+            mc = __import__(f"{pkg_name}.mesh_construction", fromlist=["TriangleMesh"])
+            if hasattr(rtcs, "EmbreeScene") and hasattr(mc, "TriangleMesh"):
+                return (pkg_name, rtcs.EmbreeScene, mc.TriangleMesh)
+        except Exception:
+            continue
+    return None
+
+
+def _probe_hou_cpp_geometry(hou_module: Any) -> bool:
+    """Return True only if ``hou_module`` provides a callable C++ ``Geometry.intersect``."""
+    if hou_module is None:
+        return False
+    geom_cls = getattr(hou_module, "Geometry", None)
+    vec_cls = getattr(hou_module, "Vector3", None)
+    if geom_cls is None or vec_cls is None:
+        return False
+    try:
+        g = geom_cls()
+        _v = vec_cls(0.0, 0.0, 0.0)
+        return callable(getattr(g, "intersect", None)) and callable(getattr(g, "createPolygon", None))
+    except Exception:
+        return False
+
+
+class SceneRaycaster:
+    """4-tier accelerated raycaster over composed USD world triangles with GeomSubset bindings.
+
+    Auto-cascade order:
+      1. ``embree`` (``embreex`` / ``pyembree`` + ``numpy``)
+      2. ``hou_cpp`` (Houdini native C++ ``hou.Geometry.intersect``)
+      3. ``numpy_bvh`` (contiguous float32/int32 NumPy SoA arrays + vectorized leaf BVH)
+      4. ``python_bvh`` (stdlib ``array('f')``/``array('i')`` flat storage + index-sliced BVH)
+    """
+
+    def __init__(
+        self,
+        stage_data: Dict[str, Any],
+        *,
+        backend: str = "auto",
+        hou_module: Any = None,
+    ) -> None:
         self.prim_id_to_path: Dict[int, str] = {0: ""}
         self.instance_id_to_path: Dict[int, str] = {0: ""}
         self.material_id_to_path: Dict[int, str] = {0: ""}
+        self.subset_id_to_path: Dict[int, str] = {0: ""}
+        self.material_id_to_pbr: Dict[int, Dict[str, Any]] = {0: _default_pbr_summary()}
         prim_to_id: Dict[str, int] = {}
         inst_to_id: Dict[str, int] = {}
         mat_to_id: Dict[str, int] = {}
+        sub_to_id: Dict[str, int] = {"": 0}
         materials = dict(stage_data.get("materials") or {})
+
+        # Flat stdlib C-arrays (compact memory footprint even without NumPy).
+        v0x = array.array("f"); v0y = array.array("f"); v0z = array.array("f")
+        v1x = array.array("f"); v1y = array.array("f"); v1z = array.array("f")
+        v2x = array.array("f"); v2y = array.array("f"); v2z = array.array("f")
+        nrmx = array.array("f"); nrmy = array.array("f"); nrmz = array.array("f")
+        bminx = array.array("f"); bminy = array.array("f"); bminz = array.array("f")
+        bmaxx = array.array("f"); bmaxy = array.array("f"); bmaxz = array.array("f")
+        cx = array.array("f"); cy = array.array("f"); cz = array.array("f")
+        prim_ids = array.array("i")
+        inst_ids = array.array("i")
+        mat_ids = array.array("i")
+        sub_ids = array.array("i")
+        mat_src_codes = array.array("i")
+        face_ids = array.array("i")
+        lettering_flags = array.array("B")
+
+        def _reg_mat(mpath: str, fallback_info: Optional[Dict[str, Any]] = None) -> int:
+            if mpath in mat_to_id:
+                return mat_to_id[mpath]
+            mid = len(mat_to_id) + 1
+            mat_to_id[mpath] = mid
+            self.material_id_to_path[mid] = mpath
+            raw_m = materials.get(mpath)
+            if raw_m is None and fallback_info:
+                raw_m = fallback_info
+            elif raw_m is not None and isinstance(raw_m, dict) and "pbr_summary" in raw_m:
+                raw_m = {**raw_m, **dict(raw_m["pbr_summary"])}
+            self.material_id_to_pbr[mid] = _default_pbr_summary(raw_m)
+            return mid
 
         for mesh in stage_data.get("meshes") or []:
             if str(mesh.get("visibility") or "inherited").lower() == "invisible":
                 continue
             usd_prim = str(mesh["usd_prim"])
             inst_path = str(mesh.get("instance_path") or usd_prim)
-            mat_path = str(mesh.get("material_path") or "")
+            base_mat_path = str(mesh.get("material_path") or "")
+            base_mat_src = str(mesh.get("material_source") or ("mesh_binding" if base_mat_path else "unbound"))
             if usd_prim not in prim_to_id:
                 pid = len(prim_to_id) + 1
                 prim_to_id[usd_prim] = pid
                 self.prim_id_to_path[pid] = usd_prim
+            pid = prim_to_id[usd_prim]
             if inst_path not in inst_to_id:
                 iid = len(inst_to_id) + 1
                 inst_to_id[inst_path] = iid
                 self.instance_id_to_path[iid] = inst_path
-            if mat_path not in mat_to_id:
-                mid = len(mat_to_id) + 1
-                mat_to_id[mat_path] = mid
-                self.material_id_to_path[mid] = mat_path
+            iid = inst_to_id[inst_path]
 
-            mat_info = dict(materials.get(mat_path) or mesh.get("material") or {})
-            alb_raw = mat_info.get("albedo") or mesh.get("albedo") or [0.7, 0.7, 0.7]
-            emi_raw = mat_info.get("emission") or mesh.get("emission") or [0.0, 0.0, 0.0]
-            albedo: Vec3 = (float(alb_raw[0]), float(alb_raw[1]), float(alb_raw[2]))
-            emission: Vec3 = (float(emi_raw[0]), float(emi_raw[1]), float(emi_raw[2]))
-            is_lettering = bool(mesh.get("is_lettering", False))
+            mesh_mat_fallback = dict(mesh.get("material") or {})
+            if "albedo" not in mesh_mat_fallback and mesh.get("albedo") is not None:
+                mesh_mat_fallback["albedo"] = mesh.get("albedo")
+            if "emission" not in mesh_mat_fallback and mesh.get("emission") is not None:
+                mesh_mat_fallback["emission"] = mesh.get("emission")
+            base_mid = _reg_mat(base_mat_path, mesh_mat_fallback)
+            base_src_code = _MAT_SOURCE_TO_CODE.get(base_mat_src, 0)
+            is_let = 1 if bool(mesh.get("is_lettering", False)) else 0
 
-            world_pts: List[Vec3] = [
-                (float(p[0]), float(p[1]), float(p[2])) for p in mesh["world_points"]
-            ]
-            counts = list(mesh.get("face_vertex_counts") or [])
-            indices = list(mesh.get("face_vertex_indices") or [])
+            # Build per-face GeomSubset material override map.
+            face_override: Dict[int, Tuple[int, int, int]] = {}
+            for sub in mesh.get("geom_subsets") or []:
+                s_mat = str(sub.get("material_path") or "")
+                s_path = str(sub.get("subset_path") or sub.get("subset_name") or "")
+                if not s_mat:
+                    continue
+                s_mid = _reg_mat(s_mat)
+                if s_path not in sub_to_id:
+                    sid = len(sub_to_id)
+                    sub_to_id[s_path] = sid
+                    self.subset_id_to_path[sid] = s_path
+                sid = sub_to_id[s_path]
+                sub_src_code = _MAT_SOURCE_TO_CODE["geom_subset"]
+                for fi in sub.get("face_indices") or []:
+                    face_override[int(fi)] = (s_mid, sid, sub_src_code)
+
+            world_pts = mesh["world_points"]
+            counts = mesh.get("face_vertex_counts") or []
+            indices = mesh.get("face_vertex_indices") or []
             cursor = 0
             for face_id, cnt in enumerate(counts):
-                face_idx = indices[cursor:cursor + cnt]
-                cursor += cnt
-                if len(face_idx) < 3:
+                cnt_i = int(cnt)
+                end_c = cursor + cnt_i
+                if cnt_i < 3:
+                    cursor = end_c
                     continue
-                p0 = world_pts[face_idx[0]]
-                for k in range(1, len(face_idx) - 1):
-                    p1 = world_pts[face_idx[k]]
-                    p2 = world_pts[face_idx[k + 1]]
-                    nrm = _v_unit(_v_cross(_v_sub(p1, p0), _v_sub(p2, p0)))
-                    bmin = (min(p0[0], p1[0], p2[0]), min(p0[1], p1[1], p2[1]), min(p0[2], p1[2], p2[2]))
-                    bmax = (max(p0[0], p1[0], p2[0]), max(p0[1], p1[1], p2[1]), max(p0[2], p1[2], p2[2]))
-                    cent = ((p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0)
-                    self.triangles.append(_Tri(
-                        index=len(self.triangles),
-                        v0=p0, v1=p1, v2=p2,
-                        normal=nrm,
-                        aabb_min=bmin, aabb_max=bmax,
-                        centroid=cent,
-                        usd_prim=usd_prim,
-                        instance_path=inst_path,
-                        face_id=face_id,
-                        material_path=mat_path,
-                        albedo=albedo,
-                        emission=emission,
-                        prim_id=prim_to_id[usd_prim],
-                        instance_id=inst_to_id[inst_path],
-                        material_id=mat_to_id[mat_path],
-                        is_lettering=is_lettering,
-                    ))
+                ov = face_override.get(face_id)
+                if ov is not None:
+                    f_mid, f_sid, f_src = ov
+                else:
+                    f_mid, f_sid, f_src = base_mid, 0, base_src_code
+                i0 = int(indices[cursor])
+                p0 = world_pts[i0]
+                p0x, p0y, p0z = float(p0[0]), float(p0[1]), float(p0[2])
+                for k in range(1, cnt_i - 1):
+                    p1 = world_pts[int(indices[cursor + k])]
+                    p2 = world_pts[int(indices[cursor + k + 1])]
+                    p1x, p1y, p1z = float(p1[0]), float(p1[1]), float(p1[2])
+                    p2x, p2y, p2z = float(p2[0]), float(p2[1]), float(p2[2])
+                    e1x, e1y, e1z = p1x - p0x, p1y - p0y, p1z - p0z
+                    e2x, e2y, e2z = p2x - p0x, p2y - p0y, p2z - p0z
+                    nx = e1y * e2z - e1z * e2y
+                    ny = e1z * e2x - e1x * e2z
+                    nz = e1x * e2y - e1y * e2x
+                    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if ln > 1e-12:
+                        nx /= ln; ny /= ln; nz /= ln
+                    else:
+                        nx = ny = nz = 0.0
+                    v0x.append(p0x); v0y.append(p0y); v0z.append(p0z)
+                    v1x.append(p1x); v1y.append(p1y); v1z.append(p1z)
+                    v2x.append(p2x); v2y.append(p2y); v2z.append(p2z)
+                    nrmx.append(nx); nrmy.append(ny); nrmz.append(nz)
+                    bminx.append(min(p0x, p1x, p2x))
+                    bminy.append(min(p0y, p1y, p2y))
+                    bminz.append(min(p0z, p1z, p2z))
+                    bmaxx.append(max(p0x, p1x, p2x))
+                    bmaxy.append(max(p0y, p1y, p2y))
+                    bmaxz.append(max(p0z, p1z, p2z))
+                    cx.append((p0x + p1x + p2x) / 3.0)
+                    cy.append((p0y + p1y + p2y) / 3.0)
+                    cz.append((p0z + p1z + p2z) / 3.0)
+                    prim_ids.append(pid)
+                    inst_ids.append(iid)
+                    mat_ids.append(f_mid)
+                    sub_ids.append(f_sid)
+                    mat_src_codes.append(f_src)
+                    face_ids.append(face_id)
+                    lettering_flags.append(is_let)
+                cursor = end_c
 
-        self.root: Optional[_BVHNode] = self._build(list(self.triangles)) if self.triangles else None
+        self._tri_count = len(v0x)
+        self._v0x, self._v0y, self._v0z = v0x, v0y, v0z
+        self._v1x, self._v1y, self._v1z = v1x, v1y, v1z
+        self._v2x, self._v2y, self._v2z = v2x, v2y, v2z
+        self._nrmx, self._nrmy, self._nrmz = nrmx, nrmy, nrmz
+        self._bminx, self._bminy, self._bminz = bminx, bminy, bminz
+        self._bmaxx, self._bmaxy, self._bmaxz = bmaxx, bmaxy, bmaxz
+        self._cx, self._cy, self._cz = cx, cy, cz
+        self._prim_ids = prim_ids
+        self._inst_ids = inst_ids
+        self._mat_ids = mat_ids
+        self._sub_ids = sub_ids
+        self._mat_src_codes = mat_src_codes
+        self._face_ids = face_ids
+        self._lettering_flags = lettering_flags
+        self._triangles_cache: Optional[List[_Tri]] = None
 
-    def _build(self, tris: List[_Tri], depth: int = 0) -> _BVHNode:
-        bmin = (
-            min(t.aabb_min[0] for t in tris),
-            min(t.aabb_min[1] for t in tris),
-            min(t.aabb_min[2] for t in tris),
+        self._perm: List[int] = list(range(self._tri_count))
+        self.root: Optional[_BVHNode] = (
+            self._build_bvh(0, self._tri_count, 0) if self._tri_count > 0 else None
         )
-        bmax = (
-            max(t.aabb_max[0] for t in tris),
-            max(t.aabb_max[1] for t in tris),
-            max(t.aabb_max[2] for t in tris),
+
+        # Optional NumPy SoA buffers + Embree / Houdini C++ acceleration backends.
+        self._np_v0 = self._np_e1 = self._np_e2 = None
+        self._embree_scene = None
+        self._embree_pkg = None
+        self._hou_geom = None
+        self._hou_mod = None
+        self.backend_name = self._init_backend(backend, hou_module=hou_module)
+
+    @property
+    def tri_count(self) -> int:
+        return self._tri_count
+
+    @property
+    def triangles(self) -> List[_Tri]:
+        """Materialize ``_Tri`` view objects lazily only when explicitly accessed."""
+        if self._triangles_cache is None:
+            out: List[_Tri] = []
+            for i in range(self._tri_count):
+                mid = self._mat_ids[i]
+                pbr = self.material_id_to_pbr.get(mid, _default_pbr_summary())
+                sid = self._sub_ids[i]
+                src_code = self._mat_src_codes[i]
+                out.append(_Tri(
+                    index=i,
+                    v0=(self._v0x[i], self._v0y[i], self._v0z[i]),
+                    v1=(self._v1x[i], self._v1y[i], self._v1z[i]),
+                    v2=(self._v2x[i], self._v2y[i], self._v2z[i]),
+                    normal=(self._nrmx[i], self._nrmy[i], self._nrmz[i]),
+                    aabb_min=(self._bminx[i], self._bminy[i], self._bminz[i]),
+                    aabb_max=(self._bmaxx[i], self._bmaxy[i], self._bmaxz[i]),
+                    centroid=(self._cx[i], self._cy[i], self._cz[i]),
+                    usd_prim=self.prim_id_to_path[self._prim_ids[i]],
+                    instance_path=self.instance_id_to_path[self._inst_ids[i]],
+                    face_id=int(self._face_ids[i]),
+                    material_path=self.material_id_to_path[mid],
+                    geom_subset=self.subset_id_to_path.get(sid, ""),
+                    material_source=_MAT_SOURCE_CODES[src_code] if 0 <= src_code < len(_MAT_SOURCE_CODES) else "unbound",
+                    albedo=(float(pbr["albedo"][0]), float(pbr["albedo"][1]), float(pbr["albedo"][2])),
+                    emission=(float(pbr["emission"][0]), float(pbr["emission"][1]), float(pbr["emission"][2])),
+                    prim_id=int(self._prim_ids[i]),
+                    instance_id=int(self._inst_ids[i]),
+                    material_id=int(mid),
+                    subset_id=int(sid),
+                    is_lettering=bool(self._lettering_flags[i]),
+                ))
+            self._triangles_cache = out
+        return self._triangles_cache
+
+    def _init_numpy_arrays(self) -> bool:
+        if _np is None or self._tri_count == 0:
+            return False
+        if self._np_v0 is not None:
+            return True
+        n = self._tri_count
+        v0 = _np.empty((n, 3), dtype=_np.float32)
+        v1 = _np.empty((n, 3), dtype=_np.float32)
+        v2 = _np.empty((n, 3), dtype=_np.float32)
+        v0[:, 0] = _np.frombuffer(self._v0x, dtype=_np.float32)
+        v0[:, 1] = _np.frombuffer(self._v0y, dtype=_np.float32)
+        v0[:, 2] = _np.frombuffer(self._v0z, dtype=_np.float32)
+        v1[:, 0] = _np.frombuffer(self._v1x, dtype=_np.float32)
+        v1[:, 1] = _np.frombuffer(self._v1y, dtype=_np.float32)
+        v1[:, 2] = _np.frombuffer(self._v1z, dtype=_np.float32)
+        v2[:, 0] = _np.frombuffer(self._v2x, dtype=_np.float32)
+        v2[:, 1] = _np.frombuffer(self._v2y, dtype=_np.float32)
+        v2[:, 2] = _np.frombuffer(self._v2z, dtype=_np.float32)
+        self._np_v0 = v0
+        self._np_e1 = v1 - v0
+        self._np_e2 = v2 - v0
+        return True
+
+    def _init_backend(self, backend: str, *, hou_module: Any = None) -> str:
+        req = str(backend or "auto").strip().lower()
+        if self._tri_count == 0:
+            return "python_bvh"
+
+        order = (
+            ("embree", "hou_cpp", "numpy_bvh", "python_bvh")
+            if req == "auto"
+            else (req,)
         )
-        if len(tris) <= 8 or depth >= 20:
-            return _BVHNode(bmin, bmax, tris=tris)
-        ext = (bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2])
-        axis = max(range(3), key=lambda a: ext[a])
-        tris.sort(key=lambda t: t.centroid[axis])
-        mid = len(tris) // 2
+        for cand in order:
+            if cand == "embree":
+                probe = _probe_embree_module()
+                if probe is not None and self._init_numpy_arrays():
+                    pkg_name, scene_cls, mesh_cls = probe
+                    try:
+                        scene = scene_cls()
+                        n = self._tri_count
+                        verts = _np.empty((n * 3, 3), dtype=_np.float32)
+                        verts[0::3] = self._np_v0
+                        verts[1::3] = self._np_v0 + self._np_e1
+                        verts[2::3] = self._np_v0 + self._np_e2
+                        faces = _np.arange(n * 3, dtype=_np.int32).reshape(n, 3)
+                        self._embree_mesh = mesh_cls(scene, verts, faces)
+                        self._embree_scene = scene
+                        self._embree_pkg = pkg_name
+                        return "embree"
+                    except Exception:
+                        self._embree_scene = None
+            elif cand == "hou_cpp":
+                hmod = hou_module if hou_module is not None else hou
+                if _probe_hou_cpp_geometry(hmod):
+                    try:
+                        g = hmod.Geometry()
+                        for i in range(self._tri_count):
+                            poly = g.createPolygon()
+                            for px, py, pz in (
+                                (self._v0x[i], self._v0y[i], self._v0z[i]),
+                                (self._v1x[i], self._v1y[i], self._v1z[i]),
+                                (self._v2x[i], self._v2y[i], self._v2z[i]),
+                            ):
+                                pt = g.createPoint()
+                                pt.setPosition((float(px), float(py), float(pz)))
+                                poly.addVertex(pt)
+                        self._hou_geom = g
+                        self._hou_mod = hmod
+                        return "hou_cpp"
+                    except Exception:
+                        self._hou_geom = None
+            elif cand == "numpy_bvh":
+                if self._init_numpy_arrays():
+                    return "numpy_bvh"
+            elif cand == "python_bvh":
+                return "python_bvh"
+        return "python_bvh"
+
+    def _build_bvh(self, start: int, end: int, depth: int) -> _BVHNode:
+        perm = self._perm
+        bminx, bminy, bminz = self._bminx, self._bminy, self._bminz
+        bmaxx, bmaxy, bmaxz = self._bmaxx, self._bmaxy, self._bmaxz
+        i0 = perm[start]
+        min_x, min_y, min_z = bminx[i0], bminy[i0], bminz[i0]
+        max_x, max_y, max_z = bmaxx[i0], bmaxy[i0], bmaxz[i0]
+        for p in range(start + 1, end):
+            idx = perm[p]
+            if bminx[idx] < min_x: min_x = bminx[idx]
+            if bminy[idx] < min_y: min_y = bminy[idx]
+            if bminz[idx] < min_z: min_z = bminz[idx]
+            if bmaxx[idx] > max_x: max_x = bmaxx[idx]
+            if bmaxy[idx] > max_y: max_y = bmaxy[idx]
+            if bmaxz[idx] > max_z: max_z = bmaxz[idx]
+        bmin = (float(min_x), float(min_y), float(min_z))
+        bmax = (float(max_x), float(max_y), float(max_z))
+        count = end - start
+        if count <= 16 or depth >= 24:
+            return _BVHNode(bmin, bmax, start=start, end=end)
+        ex, ey, ez = max_x - min_x, max_y - min_y, max_z - min_z
+        if ex >= ey and ex >= ez:
+            carr = self._cx
+        elif ey >= ez:
+            carr = self._cy
+        else:
+            carr = self._cz
+        sub = perm[start:end]
+        sub.sort(key=lambda idx: carr[idx])
+        perm[start:end] = sub
+        mid = start + (count // 2)
         return _BVHNode(
             bmin, bmax,
-            left=self._build(tris[:mid], depth + 1),
-            right=self._build(tris[mid:], depth + 1),
+            left=self._build_bvh(start, mid, depth + 1),
+            right=self._build_bvh(mid, end, depth + 1),
+            start=start, end=end,
         )
+
+    def _format_hit(self, tri_idx: int, dist: float, u: float, v: float, origin: Vec3, direction: Vec3) -> Dict[str, Any]:
+        pos = _v_add(origin, _v_scale(direction, dist))
+        nrm = (float(self._nrmx[tri_idx]), float(self._nrmy[tri_idx]), float(self._nrmz[tri_idx]))
+        if _v_dot(nrm, direction) > 0.0:
+            nrm = (-nrm[0], -nrm[1], -nrm[2])
+        pid = int(self._prim_ids[tri_idx])
+        iid = int(self._inst_ids[tri_idx])
+        mid = int(self._mat_ids[tri_idx])
+        sid = int(self._sub_ids[tri_idx])
+        src_code = int(self._mat_src_codes[tri_idx])
+        pbr = self.material_id_to_pbr.get(mid, _default_pbr_summary())
+        return {
+            "distance": float(dist),
+            "world_pos": [pos[0], pos[1], pos[2]],
+            "world_normal": [nrm[0], nrm[1], nrm[2]],
+            "barycentrics": [1.0 - u - v, float(u), float(v)],
+            "usd_prim": self.prim_id_to_path[pid],
+            "instance_path": self.instance_id_to_path[iid],
+            "face_id": int(self._face_ids[tri_idx]),
+            "material_path": self.material_id_to_path[mid],
+            "geom_subset": self.subset_id_to_path.get(sid, ""),
+            "material_source": _MAT_SOURCE_CODES[src_code] if 0 <= src_code < len(_MAT_SOURCE_CODES) else "unbound",
+            "material_summary": pbr,
+            "triangle_index": int(tri_idx),
+            "prim_id": pid,
+            "instance_id": iid,
+            "material_id": mid,
+            "subset_id": sid,
+            "albedo": list(pbr["albedo"]),
+            "emission": list(pbr["emission"]),
+            "roughness": float(pbr["roughness"]),
+            "metallic": float(pbr["metallic"]),
+            "is_lettering": bool(self._lettering_flags[tri_idx]),
+            "ray_backend": self.backend_name,
+        }
+
+    def _raycast_bvh(
+        self,
+        origin: Vec3,
+        d: Vec3,
+        max_dist: float,
+        ignored: set[str],
+    ) -> Optional[Dict[str, Any]]:
+        if self.root is None:
+            return None
+        ox, oy, oz = origin
+        dx, dy, dz = d
+        inv_dir = (
+            1.0 / dx if abs(dx) > 1e-12 else 1e30,
+            1.0 / dy if abs(dy) > 1e-12 else 1e30,
+            1.0 / dz if abs(dz) > 1e-12 else 1e30,
+        )
+        best_t = float(max_dist)
+        best_idx = -1
+        best_u = 0.0
+        best_v = 0.0
+        use_np = self.backend_name == "numpy_bvh" and self._np_v0 is not None
+        perm = self._perm
+        stack = [self.root]
+
+        while stack:
+            node = stack.pop()
+            if not _aabb_hit(node.bmin, node.bmax, origin, inv_dir, best_t):
+                continue
+            if node.left is None and node.right is None:
+                idxs = perm[node.start:node.end]
+                if use_np:
+                    arr_idx = _np.asarray(idxs, dtype=_np.int32)
+                    v0 = self._np_v0[arr_idx]
+                    e1 = self._np_e1[arr_idx]
+                    e2 = self._np_e2[arr_idx]
+                    dir_arr = _np.asarray(d, dtype=_np.float32)
+                    org_arr = _np.asarray(origin, dtype=_np.float32)
+                    h = _np.cross(dir_arr, e2)
+                    det = _np.einsum("ij,ij->i", e1, h)
+                    valid = _np.abs(det) >= 1e-9
+                    if not _np.any(valid):
+                        continue
+                    safe_det = _np.where(valid, det, 1.0)
+                    inv_det = 1.0 / safe_det
+                    s = org_arr - v0
+                    u = inv_det * _np.einsum("ij,ij->i", s, h)
+                    valid &= (u >= 0.0) & (u <= 1.0)
+                    q = _np.cross(s, e1)
+                    v = inv_det * _np.einsum("ij,j->i", q, dir_arr)
+                    valid &= (v >= 0.0) & ((u + v) <= 1.0)
+                    t = inv_det * _np.einsum("ij,ij->i", e2, q)
+                    valid &= (t > 1e-5) & (t < best_t)
+                    hit_pos = _np.nonzero(valid)[0]
+                    for loc in hit_pos:
+                        ti = int(idxs[int(loc)])
+                        if ignored and self.prim_id_to_path[self._prim_ids[ti]] in ignored:
+                            continue
+                        tv = float(t[loc])
+                        if tv < best_t:
+                            best_t = tv
+                            best_idx = ti
+                            best_u = float(u[loc])
+                            best_v = float(v[loc])
+                else:
+                    for ti in idxs:
+                        if ignored and self.prim_id_to_path[self._prim_ids[ti]] in ignored:
+                            continue
+                        hit = _tri_hit_coords(
+                            self._v0x[ti], self._v0y[ti], self._v0z[ti],
+                            self._v1x[ti] - self._v0x[ti], self._v1y[ti] - self._v0y[ti], self._v1z[ti] - self._v0z[ti],
+                            self._v2x[ti] - self._v0x[ti], self._v2y[ti] - self._v0y[ti], self._v2z[ti] - self._v0z[ti],
+                            ox, oy, oz, dx, dy, dz, best_t,
+                        )
+                        if hit is not None:
+                            best_t, best_u, best_v = hit
+                            best_idx = ti
+            else:
+                if node.left is not None:
+                    stack.append(node.left)
+                if node.right is not None:
+                    stack.append(node.right)
+
+        if best_idx < 0:
+            return None
+        return self._format_hit(best_idx, best_t, best_u, best_v, origin, d)
 
     def raycast(
         self,
@@ -503,109 +1049,174 @@ class SceneRaycaster:
         max_dist: float = 1e9,
         ignore_prims: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        if self.root is None:
+        if self._tri_count == 0:
             return None
         d = _v_unit(direction)
         if _v_norm(d) < 1e-12:
             return None
-        inv_dir = (
-            1.0 / d[0] if abs(d[0]) > 1e-12 else 1e30,
-            1.0 / d[1] if abs(d[1]) > 1e-12 else 1e30,
-            1.0 / d[2] if abs(d[2]) > 1e-12 else 1e30,
-        )
         ignored = set(ignore_prims or [])
-        best_t = float(max_dist)
-        best_hit: Optional[Tuple[_Tri, float, float]] = None
+        if not ignored and self.backend_name == "embree" and self._embree_scene is not None:
+            org = _np.array([[origin[0], origin[1], origin[2]]], dtype=_np.float32)
+            dirs = _np.array([[d[0], d[1], d[2]]], dtype=_np.float32)
+            res = self._embree_scene.run(org, dirs, query="INTERSECT", output=1)
+            tri_idx = int(res["primID"][0])
+            tfar = float(res["tfar"][0])
+            if tri_idx >= 0 and 1e-5 < tfar < float(max_dist):
+                return self._format_hit(tri_idx, tfar, float(res["u"][0]), float(res["v"][0]), origin, d)
+            return None
+        if not ignored and self.backend_name == "hou_cpp" and self._hou_geom is not None and self._hou_mod is not None:
+            V3 = self._hou_mod.Vector3
+            pos_v = V3(0.0, 0.0, 0.0)
+            nrm_v = V3(0.0, 0.0, 0.0)
+            uvw_v = V3(0.0, 0.0, 0.0)
+            tri_idx = int(self._hou_geom.intersect(V3(*origin), V3(*d), pos_v, nrm_v, uvw_v))
+            if 0 <= tri_idx < self._tri_count:
+                dist = math.sqrt(
+                    (float(pos_v[0]) - origin[0]) ** 2
+                    + (float(pos_v[1]) - origin[1]) ** 2
+                    + (float(pos_v[2]) - origin[2]) ** 2
+                )
+                if 1e-5 < dist < float(max_dist):
+                    return self._format_hit(tri_idx, dist, float(uvw_v[0]), float(uvw_v[1]), origin, d)
+            return None
+        return self._raycast_bvh(origin, d, float(max_dist), ignored)
 
+    def raycast_batch(
+        self,
+        origins: Sequence[Vec3],
+        directions: Sequence[Vec3],
+        max_dist: float = 1e9,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """Trace a batch of rays using Embree SIMD packetization when available."""
+        n = len(origins)
+        if n == 0 or self._tri_count == 0:
+            return [None] * n
+        if self.backend_name == "embree" and self._embree_scene is not None and _np is not None:
+            org = _np.asarray(origins, dtype=_np.float32)
+            dirs = _np.asarray(directions, dtype=_np.float32)
+            norms = _np.linalg.norm(dirs, axis=1, keepdims=True)
+            safe_n = _np.where(norms > 1e-12, norms, 1.0)
+            dirs_u = dirs / safe_n
+            res = self._embree_scene.run(org, dirs_u, query="INTERSECT", output=1)
+            prim_arr = res["primID"]
+            tfar_arr = res["tfar"]
+            u_arr = res["u"]
+            v_arr = res["v"]
+            out: List[Optional[Dict[str, Any]]] = []
+            max_d = float(max_dist)
+            for i in range(n):
+                if float(norms[i, 0]) <= 1e-12:
+                    out.append(None)
+                    continue
+                ti = int(prim_arr[i])
+                tf = float(tfar_arr[i])
+                if ti >= 0 and 1e-5 < tf < max_d:
+                    du = (float(dirs_u[i, 0]), float(dirs_u[i, 1]), float(dirs_u[i, 2]))
+                    og = (float(org[i, 0]), float(org[i, 1]), float(org[i, 2]))
+                    out.append(self._format_hit(ti, tf, float(u_arr[i]), float(v_arr[i]), og, du))
+                else:
+                    out.append(None)
+            return out
+        return [self.raycast(o, d, max_dist=max_dist) for o, d in zip(origins, directions)]
+
+    def closest_surface_distance(self, point: Vec3) -> Tuple[float, Optional[_Tri]]:
+        """BVH-pruned exact point-to-triangle distance to the nearest mesh triangle."""
+        if self.root is None:
+            return float("inf"), None
+        best_d2 = float("inf")
+        best_idx = -1
+        perm = self._perm
+        stack: List[Tuple[float, _BVHNode]] = [(_aabb_min_dist2(self.root.bmin, self.root.bmax, point), self.root)]
+        while stack:
+            nd2, node = stack.pop()
+            if nd2 >= best_d2:
+                continue
+            if node.left is None and node.right is None:
+                for ti in perm[node.start:node.end]:
+                    dx = max(self._bminx[ti] - point[0], 0.0, point[0] - self._bmaxx[ti])
+                    dy = max(self._bminy[ti] - point[1], 0.0, point[1] - self._bmaxy[ti])
+                    dz = max(self._bminz[ti] - point[2], 0.0, point[2] - self._bmaxz[ti])
+                    if dx * dx + dy * dy + dz * dz >= best_d2:
+                        continue
+                    d2 = _point_tri_dist2(
+                        point,
+                        (self._v0x[ti], self._v0y[ti], self._v0z[ti]),
+                        (self._v1x[ti], self._v1y[ti], self._v1z[ti]),
+                        (self._v2x[ti], self._v2y[ti], self._v2z[ti]),
+                    )
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_idx = ti
+            else:
+                children = []
+                if node.left is not None:
+                    cd2 = _aabb_min_dist2(node.left.bmin, node.left.bmax, point)
+                    if cd2 < best_d2:
+                        children.append((cd2, node.left))
+                if node.right is not None:
+                    cd2 = _aabb_min_dist2(node.right.bmin, node.right.bmax, point)
+                    if cd2 < best_d2:
+                        children.append((cd2, node.right))
+                # Push farther child first so nearer child pops first and tightens best_d2.
+                children.sort(key=lambda item: item[0], reverse=True)
+                stack.extend(children)
+        if best_idx < 0:
+            return float("inf"), None
+        tri_obj = self.triangles[best_idx]
+        return math.sqrt(best_d2), tri_obj
+
+    def slice_plane(self, plane_origin: Vec3, plane_normal: Vec3) -> List[Dict[str, Any]]:
+        """BVH-pruned plane intersection returning segments per ``usd_prim``."""
+        n = _v_unit(plane_normal)
+        if _v_norm(n) < 1e-10:
+            raise ValueError("plane_normal must be non-zero")
+        if self.root is None:
+            return []
+        d0 = _v_dot(n, plane_origin)
+        segments: List[Dict[str, Any]] = []
+        perm = self._perm
         stack = [self.root]
         while stack:
             node = stack.pop()
-            if not _aabb_hit(node.bmin, node.bmax, origin, inv_dir, best_t):
+            if not _aabb_straddles_plane(node.bmin, node.bmax, plane_origin, n):
                 continue
-            if node.tris is not None:
-                for tri in node.tris:
-                    if ignored and tri.usd_prim in ignored:
+            if node.left is None and node.right is None:
+                for ti in perm[node.start:node.end]:
+                    if not _aabb_straddles_plane(
+                        (self._bminx[ti], self._bminy[ti], self._bminz[ti]),
+                        (self._bmaxx[ti], self._bmaxy[ti], self._bmaxz[ti]),
+                        plane_origin, n,
+                    ):
                         continue
-                    hit = _tri_hit(tri, origin, d, best_t)
-                    if hit is not None:
-                        best_t = hit[0]
-                        best_hit = (tri, hit[1], hit[2])
+                    verts = (
+                        (self._v0x[ti], self._v0y[ti], self._v0z[ti]),
+                        (self._v1x[ti], self._v1y[ti], self._v1z[ti]),
+                        (self._v2x[ti], self._v2y[ti], self._v2z[ti]),
+                    )
+                    dists = (_v_dot(n, verts[0]) - d0, _v_dot(n, verts[1]) - d0, _v_dot(n, verts[2]) - d0)
+                    pts: List[Vec3] = []
+                    for i in range(3):
+                        j = (i + 1) % 3
+                        di, dj = dists[i], dists[j]
+                        if abs(di) < 1e-9:
+                            pts.append(verts[i])
+                        if (di > 0.0 and dj < 0.0) or (di < 0.0 and dj > 0.0):
+                            t = di / (di - dj)
+                            pts.append(_v_add(verts[i], _v_scale(_v_sub(verts[j], verts[i]), t)))
+                    if len(pts) >= 2:
+                        a, b = pts[0], pts[-1]
+                        if _v_norm(_v_sub(b, a)) > 1e-6:
+                            segments.append({
+                                "usd_prim": self.prim_id_to_path[self._prim_ids[ti]],
+                                "face_id": int(self._face_ids[ti]),
+                                "a": [a[0], a[1], a[2]],
+                                "b": [b[0], b[1], b[2]],
+                            })
             else:
                 if node.left is not None:
                     stack.append(node.left)
                 if node.right is not None:
                     stack.append(node.right)
-
-        if best_hit is None:
-            return None
-        tri, u, v = best_hit
-        pos = _v_add(origin, _v_scale(d, best_t))
-        nrm = tri.normal
-        if _v_dot(nrm, d) > 0:
-            nrm = _v_scale(nrm, -1.0)
-        return {
-            "distance": best_t,
-            "world_pos": [pos[0], pos[1], pos[2]],
-            "world_normal": [nrm[0], nrm[1], nrm[2]],
-            "barycentrics": [1.0 - u - v, u, v],
-            "usd_prim": tri.usd_prim,
-            "instance_path": tri.instance_path,
-            "face_id": tri.face_id,
-            "material_path": tri.material_path,
-            "triangle_index": tri.index,
-            "prim_id": tri.prim_id,
-            "instance_id": tri.instance_id,
-            "material_id": tri.material_id,
-            "albedo": list(tri.albedo),
-            "emission": list(tri.emission),
-            "is_lettering": tri.is_lettering,
-        }
-
-    def closest_surface_distance(self, point: Vec3) -> Tuple[float, Optional[_Tri]]:
-        """Compute exact point-to-triangle distance to the nearest mesh triangle."""
-        best_d2 = float("inf")
-        best_tri: Optional[_Tri] = None
-        for tri in self.triangles:
-            # Fast AABB lower-bound reject.
-            dx = max(tri.aabb_min[0] - point[0], 0.0, point[0] - tri.aabb_max[0])
-            dy = max(tri.aabb_min[1] - point[1], 0.0, point[1] - tri.aabb_max[1])
-            dz = max(tri.aabb_min[2] - point[2], 0.0, point[2] - tri.aabb_max[2])
-            if dx * dx + dy * dy + dz * dz >= best_d2:
-                continue
-            d2 = _point_tri_dist2(point, tri.v0, tri.v1, tri.v2)
-            if d2 < best_d2:
-                best_d2 = d2
-                best_tri = tri
-        return math.sqrt(best_d2) if best_tri is not None else float("inf"), best_tri
-
-    def slice_plane(self, plane_origin: Vec3, plane_normal: Vec3) -> List[Dict[str, Any]]:
-        """Intersect all stage triangles with a plane and return segments per ``usd_prim``."""
-        n = _v_unit(plane_normal)
-        if _v_norm(n) < 1e-10:
-            raise ValueError("plane_normal must be non-zero")
-        d0 = _v_dot(n, plane_origin)
-        segments: List[Dict[str, Any]] = []
-        for tri in self.triangles:
-            verts = (tri.v0, tri.v1, tri.v2)
-            dists = (_v_dot(n, verts[0]) - d0, _v_dot(n, verts[1]) - d0, _v_dot(n, verts[2]) - d0)
-            pts: List[Vec3] = []
-            for i in range(3):
-                j = (i + 1) % 3
-                di, dj = dists[i], dists[j]
-                if abs(di) < 1e-9:
-                    pts.append(verts[i])
-                if (di > 0.0 and dj < 0.0) or (di < 0.0 and dj > 0.0):
-                    t = di / (di - dj)
-                    pts.append(_v_add(verts[i], _v_scale(_v_sub(verts[j], verts[i]), t)))
-            if len(pts) >= 2:
-                a, b = pts[0], pts[-1]
-                if _v_norm(_v_sub(b, a)) > 1e-6:
-                    segments.append({
-                        "usd_prim": tri.usd_prim,
-                        "face_id": tri.face_id,
-                        "a": [a[0], a[1], a[2]],
-                        "b": [b[0], b[1], b[2]],
-                    })
         return segments
 
 
@@ -845,6 +1456,32 @@ class MetrologicalInspectionMixin:
             self._protected_manifests = {}
         if not hasattr(self, "_metro_calibration_cache"):
             self._metro_calibration_cache = {}
+        if not hasattr(self, "_raycaster_cache"):
+            self._raycaster_cache = OrderedDict()
+
+    def _get_cached_raycaster(
+        self,
+        lop_path: str,
+        extracted: Dict[str, Any],
+        *,
+        backend: str = "auto",
+    ) -> SceneRaycaster:
+        self._ensure_protection_state()
+        key = (
+            str(lop_path),
+            str(extracted.get("scene_revision") or ""),
+            len(extracted.get("meshes") or []),
+            str(backend or "auto").strip().lower(),
+        )
+        cached = self._raycaster_cache.get(key)
+        if cached is not None:
+            self._raycaster_cache.move_to_end(key)
+            return cached
+        rc = SceneRaycaster(extracted, backend=backend, hou_module=self._metro_hou())
+        self._raycaster_cache[key] = rc
+        while len(self._raycaster_cache) > 4:
+            self._raycaster_cache.popitem(last=False)
+        return rc
 
     def _resolve_stage_obj(self, lop_path: str):
         h = self._metro_hou()
@@ -858,8 +1495,91 @@ class MetrologicalInspectionMixin:
             raise RuntimeError(f"Solaris stage unavailable on {lop_path}")
         return node, stage
 
-    def _extract_raw_stage_dict(self, stage: Any, time_code: Optional[float] = None) -> Dict[str, Any]:
-        """Support both real ``pxr.Usd.Stage`` and structured Python stage fixtures."""
+    @staticmethod
+    def _fast_layer_stack_hashes(stage: Any) -> Dict[str, str]:
+        layer_hashes: Dict[str, str] = {}
+        for lyr in stage.GetLayerStack():
+            ident = str(lyr.identifier)
+            real_path = str(getattr(lyr, "realPath", "") or "")
+            if real_path and os.path.isfile(real_path):
+                try:
+                    st = os.stat(real_path)
+                    sig = f"{real_path}:{st.st_size}:{st.st_mtime_ns}:{bool(lyr.dirty)}"
+                    layer_hashes[ident] = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+                    continue
+                except OSError:
+                    pass
+            try:
+                content = lyr.ExportToString() if callable(getattr(lyr, "ExportToString", None)) else ""
+                layer_hashes[ident] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            except Exception:
+                layer_hashes[ident] = ""
+        return layer_hashes
+
+    def _collect_stage_mesh_bounds(
+        self,
+        stage: Any,
+        *,
+        time_code: Optional[float] = None,
+        prim_patterns: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Compute lightweight world AABBs for all USD meshes via C++ ``UsdGeom.BBoxCache`` without unpacking points."""
+        if isinstance(stage, dict):
+            out: Dict[str, Dict[str, Any]] = {}
+            patterns = list(prim_patterns) if prim_patterns else ["/*"]
+            for m in stage.get("meshes") or []:
+                pp = str(m["usd_prim"])
+                if not _match_prim_patterns(pp, patterns):
+                    continue
+                bmin, bmax = _compute_mesh_aabb(m.get("world_points") or m.get("points") or [])
+                out[pp] = {
+                    "aabb_min": bmin,
+                    "aabb_max": bmax,
+                    "visibility": str(m.get("visibility") or "inherited"),
+                }
+            return out
+        try:
+            from pxr import Usd, UsdGeom  # type: ignore
+        except ImportError:
+            return {}
+        tc = Usd.TimeCode(time_code) if time_code is not None else Usd.TimeCode.Default()
+        bbox_cache = UsdGeom.BBoxCache(
+            tc, [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy]
+        )
+        patterns = list(prim_patterns) if prim_patterns else ["/*"]
+        trav = stage.Traverse(Usd.TraverseInstanceProxies()) if callable(getattr(Usd, "TraverseInstanceProxies", None)) else stage.Traverse()
+        out = {}
+        for prim in trav:
+            if not prim.IsA(UsdGeom.Mesh):
+                continue
+            pp = str(prim.GetPath())
+            if not _match_prim_patterns(pp, patterns):
+                continue
+            mesh = UsdGeom.Mesh(prim)
+            vis = str(mesh.ComputeVisibility(tc))
+            rng = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+            if rng.IsEmpty():
+                bmin, bmax = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+            else:
+                lo, hi = rng.GetMin(), rng.GetMax()
+                bmin = [float(lo[0]), float(lo[1]), float(lo[2])]
+                bmax = [float(hi[0]), float(hi[1]), float(hi[2])]
+            out[pp] = {"aabb_min": bmin, "aabb_max": bmax, "visibility": vis}
+        return out
+
+    def _extract_raw_stage_dict(
+        self,
+        stage: Any,
+        time_code: Optional[float] = None,
+        *,
+        prim_patterns: Optional[Sequence[str]] = None,
+        query_bounds: Optional[Dict[str, Sequence[float]]] = None,
+        query_rays: Optional[Sequence[Tuple[Vec3, Vec3, float]]] = None,
+        query_plane: Optional[Tuple[Vec3, Vec3]] = None,
+        skip_invisible: bool = False,
+        include_materials: bool = True,
+    ) -> Dict[str, Any]:
+        """Support both real ``pxr.Usd.Stage`` (with BBox culling & GeomSubsets) and dict fixtures."""
         if isinstance(stage, dict):
             return dict(stage)
         if callable(getattr(stage, "to_houdinilens_dict", None)):
@@ -873,22 +1593,69 @@ class MetrologicalInspectionMixin:
 
         tc = Usd.TimeCode(time_code) if time_code is not None else Usd.TimeCode.Default()
         xform_cache = UsdGeom.XformCache(tc)
+        bbox_cache = UsdGeom.BBoxCache(
+            tc, [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy]
+        )
         meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
         up_axis = str(UsdGeom.GetStageUpAxis(stage))
         root_layer = stage.GetRootLayer()
-        layer_hashes: Dict[str, str] = {}
-        for lyr in stage.GetLayerStack():
-            ident = str(lyr.identifier)
-            try:
-                content = lyr.ExportToString() if callable(getattr(lyr, "ExportToString", None)) else ""
-                layer_hashes[ident] = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            except Exception:
-                layer_hashes[ident] = ""
+        layer_hashes = self._fast_layer_stack_hashes(stage)
 
+        patterns = list(prim_patterns) if prim_patterns else None
+        q_bmin = q_bmax = None
+        if query_bounds:
+            lo = query_bounds.get("min") or [-1e12, -1e12, -1e12]
+            hi = query_bounds.get("max") or [1e12, 1e12, 1e12]
+            q_bmin = (float(lo[0]), float(lo[1]), float(lo[2]))
+            q_bmax = (float(hi[0]), float(hi[1]), float(hi[2]))
+
+        ray_prepped: List[Tuple[Vec3, Vec3, float]] = []
+        if query_rays:
+            for orig, direction, max_d in query_rays:
+                d = _v_unit((float(direction[0]), float(direction[1]), float(direction[2])))
+                if _v_norm(d) < 1e-12:
+                    continue
+                inv_d = (
+                    1.0 / d[0] if abs(d[0]) > 1e-12 else 1e30,
+                    1.0 / d[1] if abs(d[1]) > 1e-12 else 1e30,
+                    1.0 / d[2] if abs(d[2]) > 1e-12 else 1e30,
+                )
+                ray_prepped.append(((float(orig[0]), float(orig[1]), float(orig[2])), inv_d, float(max_d)))
+
+        plane_prepped: Optional[Tuple[Vec3, Vec3]] = None
+        if query_plane is not None:
+            pn = _v_unit((float(query_plane[1][0]), float(query_plane[1][1]), float(query_plane[1][2])))
+            if _v_norm(pn) > 1e-10:
+                plane_prepped = ((float(query_plane[0][0]), float(query_plane[0][1]), float(query_plane[0][2])), pn)
+
+        has_spatial_cull = (q_bmin is not None) or bool(ray_prepped) or (plane_prepped is not None)
         meshes: List[Dict[str, Any]] = []
         cameras: List[Dict[str, Any]] = []
         materials: Dict[str, Dict[str, Any]] = {}
-        for prim in stage.Traverse():
+        total_stage_meshes = 0
+        culled_mesh_count = 0
+
+        def _ensure_material(mpath: str) -> None:
+            if not include_materials or not mpath or mpath in materials:
+                return
+            materials[mpath] = extract_usd_material_network(stage, mpath, time_code=time_code)
+
+        def _find_instance_ancestor(prim_obj: Any) -> Optional[str]:
+            if not (callable(getattr(prim_obj, "IsInstanceProxy", None)) and prim_obj.IsInstanceProxy()):
+                return None
+            cur = prim_obj.GetParent()
+            while cur and cur.IsValid():
+                if callable(getattr(cur, "IsInstance", None)) and cur.IsInstance():
+                    return str(cur.GetPath())
+                cur = cur.GetParent()
+            return str(prim_obj.GetPath())
+
+        trav = (
+            stage.Traverse(Usd.TraverseInstanceProxies())
+            if callable(getattr(Usd, "TraverseInstanceProxies", None))
+            else stage.Traverse()
+        )
+        for prim in trav:
             ppath = str(prim.GetPath())
             if prim.IsA(UsdGeom.Camera):
                 cam = UsdGeom.Camera(prim)
@@ -907,33 +1674,114 @@ class MetrologicalInspectionMixin:
                     "projection": str(cam.GetProjectionAttr().Get(tc) or "perspective"),
                 })
             elif prim.IsA(UsdGeom.Mesh):
+                total_stage_meshes += 1
+                if patterns is not None and not _match_prim_patterns(ppath, patterns):
+                    culled_mesh_count += 1
+                    continue
                 mesh = UsdGeom.Mesh(prim)
-                pts = list(mesh.GetPointsAttr().Get(tc) or [])
+                vis = str(mesh.ComputeVisibility(tc))
+                if skip_invisible and vis.lower() == "invisible":
+                    culled_mesh_count += 1
+                    continue
+
+                if has_spatial_cull:
+                    rng = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                    if not rng.IsEmpty():
+                        lo_v, hi_v = rng.GetMin(), rng.GetMax()
+                        mbmin = (float(lo_v[0]), float(lo_v[1]), float(lo_v[2]))
+                        mbmax = (float(hi_v[0]), float(hi_v[1]), float(hi_v[2]))
+                        if q_bmin is not None and q_bmax is not None and not _aabb_overlap(mbmin, mbmax, q_bmin, q_bmax):
+                            culled_mesh_count += 1
+                            continue
+                        if ray_prepped and not any(_aabb_hit(mbmin, mbmax, ro, inv_rd, md) for ro, inv_rd, md in ray_prepped):
+                            culled_mesh_count += 1
+                            continue
+                        if plane_prepped is not None and not _aabb_straddles_plane(mbmin, mbmax, plane_prepped[0], plane_prepped[1]):
+                            culled_mesh_count += 1
+                            continue
+
+                raw_pts = mesh.GetPointsAttr().Get(tc)
+                pts_seq = raw_pts if raw_pts is not None else []
                 counts = list(mesh.GetFaceVertexCountsAttr().Get(tc) or [])
                 indices = list(mesh.GetFaceVertexIndicesAttr().Get(tc) or [])
                 gf_m = xform_cache.GetLocalToWorldTransform(prim)
                 wt = [[float(gf_m[c][r]) for c in range(4)] for r in range(4)]
-                wpts = [_mat4_point(wt, (float(p[0]), float(p[1]), float(p[2]))) for p in pts]
-                vis = str(mesh.ComputeVisibility(tc))
+                if _np is not None and len(pts_seq) > 0:
+                    pts_arr = _np.asarray(pts_seq, dtype=_np.float64)
+                    rot_t = _np.asarray([wt[0][:3], wt[1][:3], wt[2][:3]], dtype=_np.float64).T
+                    trans = _np.asarray([wt[0][3], wt[1][3], wt[2][3]], dtype=_np.float64)
+                    wpts_list = (pts_arr @ rot_t + trans).tolist()
+                    lpts_list = pts_arr.tolist()
+                else:
+                    lpts_list = [[float(p[0]), float(p[1]), float(p[2])] for p in pts_seq]
+                    wpts_list = [list(_mat4_point(wt, (p[0], p[1], p[2]))) for p in lpts_list]
+
                 purp = str(mesh.ComputePurpose())
                 binding = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
                 mat_path = str(binding.GetPath()) if binding else ""
-                if mat_path and mat_path not in materials:
-                    materials[mat_path] = {"albedo": [0.7, 0.7, 0.7], "emission": [0.0, 0.0, 0.0]}
-                authored = str(prim.GetPrimStack()[0].layer.identifier) if prim.GetPrimStack() else str(root_layer.identifier)
+                if mat_path:
+                    mat_source = "mesh_binding" if prim.HasRelationship("material:binding") else "inherited"
+                    _ensure_material(mat_path)
+                else:
+                    mat_source = "unbound"
+
+                # Resolve per-face UsdGeom.Subset material bindings (including inside instance proxies).
+                geom_subsets: List[Dict[str, Any]] = []
+                seen_subs = set()
+                sub_candidates = list(UsdGeom.Subset.GetAllGeomSubsets(mesh))
+                try:
+                    sub_candidates += list(UsdShade.MaterialBindingAPI(prim).GetMaterialBindSubsets())
+                except Exception:
+                    pass
+                for sub in sub_candidates:
+                    sp = str(sub.GetPath())
+                    if sp in seen_subs:
+                        continue
+                    seen_subs.add(sp)
+                    elem_type = str(sub.GetElementTypeAttr().Get() or "face").lower()
+                    if elem_type not in {"face", ""}:
+                        continue
+                    s_mat_obj = UsdShade.MaterialBindingAPI(sub.GetPrim()).ComputeBoundMaterial()[0]
+                    s_mat_path = str(s_mat_obj.GetPath()) if s_mat_obj else ""
+                    if not s_mat_path:
+                        rel = sub.GetPrim().GetRelationship("material:binding")
+                        if rel and rel.IsValid():
+                            tgts = rel.GetTargets()
+                            if tgts:
+                                s_mat_path = str(tgts[0])
+                    if s_mat_path:
+                        _ensure_material(s_mat_path)
+                    fam = str(sub.GetFamilyNameAttr().Get() or "")
+                    f_idxs = [int(fi) for fi in (sub.GetIndicesAttr().Get(tc) or [])]
+                    if s_mat_path or fam == "materialBind":
+                        geom_subsets.append({
+                            "subset_name": str(sub.GetPrim().GetName()),
+                            "subset_path": sp,
+                            "family_name": fam or "materialBind",
+                            "material_path": s_mat_path,
+                            "face_indices": f_idxs,
+                        })
+
+                pstack = prim.GetPrimStack()
+                authored = str(pstack[0].layer.identifier) if pstack else str(root_layer.identifier)
+                inst_anc = _find_instance_ancestor(prim)
+                is_proxy = bool(callable(getattr(prim, "IsInstanceProxy", None)) and prim.IsInstanceProxy())
+                proto_path = str(prim.GetPrototype().GetPath()) if is_proxy else None
                 meshes.append({
                     "usd_prim": ppath,
-                    "points": [[float(p[0]), float(p[1]), float(p[2])] for p in pts],
-                    "world_points": [[p[0], p[1], p[2]] for p in wpts],
+                    "points": lpts_list,
+                    "world_points": wpts_list,
                     "face_vertex_counts": [int(c) for c in counts],
                     "face_vertex_indices": [int(i) for i in indices],
                     "world_transform": wt,
                     "visibility": vis,
                     "purpose": purp,
                     "material_path": mat_path,
+                    "material_source": mat_source,
+                    "geom_subsets": geom_subsets,
                     "authored_layer": authored,
-                    "prototype_path": str(prim.GetPrototype().GetPath()) if prim.IsInstanceProxy() else None,
-                    "instance_path": ppath if prim.IsInstanceProxy() else None,
+                    "prototype_path": proto_path,
+                    "instance_path": inst_anc if inst_anc is not None else (ppath if is_proxy else None),
                 })
         return {
             "meters_per_unit": meters_per_unit,
@@ -943,6 +1791,8 @@ class MetrologicalInspectionMixin:
             "meshes": meshes,
             "cameras": cameras,
             "materials": materials,
+            "total_stage_meshes": total_stage_meshes,
+            "culled_mesh_count": culled_mesh_count,
             "frame_transform_applied": bool(stage.GetRootLayer().customLayerData.get("frame_transform_applied")),
             "coordinate_frame_id": stage.GetRootLayer().customLayerData.get("coordinate_frame_id"),
         }
@@ -958,10 +1808,23 @@ class MetrologicalInspectionMixin:
         time_code: Optional[float] = None,
         apply_frame_transform: Optional[Mat4] = None,
         coordinate_frame_id: Optional[str] = None,
+        query_rays: Optional[Sequence[Tuple[Vec3, Vec3, float]]] = None,
+        query_plane: Optional[Tuple[Vec3, Vec3]] = None,
+        skip_invisible: bool = False,
     ) -> Dict[str, Any]:
-        """Extract composed USD meshes/cameras with strict empty-coverage and double-frame guards."""
+        """Extract composed USD meshes/cameras with strict empty-coverage, double-frame, and BBox culling guards."""
         _node, stage = self._resolve_stage_obj(lop_path)
-        raw = self._extract_raw_stage_dict(stage, time_code=time_code)
+        patterns = list(prim_patterns) if prim_patterns else ["/*"]
+        raw_bounds = bounds if apply_frame_transform is None else None
+        raw = self._extract_raw_stage_dict(
+            stage,
+            time_code=time_code,
+            prim_patterns=patterns,
+            query_bounds=raw_bounds,
+            query_rays=query_rays if apply_frame_transform is None else None,
+            query_plane=query_plane if apply_frame_transform is None else None,
+            skip_invisible=skip_invisible,
+        )
 
         # Double coordinate-frame transform guard (Handoff Section 4.3).
         if apply_frame_transform is not None:
@@ -975,10 +1838,9 @@ class MetrologicalInspectionMixin:
                     details={"coordinate_frame_id": raw.get("coordinate_frame_id"), "requested": coordinate_frame_id},
                 )
 
-        patterns = list(prim_patterns) if prim_patterns else ["/*"]
         allowed_purposes = {str(p).lower() for p in purposes} if purposes else None
         allowed_collections = set(collections) if collections else None
-        total_meshes = len(raw.get("meshes") or [])
+        total_meshes = int(raw.get("total_stage_meshes", len(raw.get("meshes") or [])))
         filtered_meshes: List[Dict[str, Any]] = []
 
         for mesh in raw.get("meshes") or []:
@@ -986,6 +1848,8 @@ class MetrologicalInspectionMixin:
             if not _match_prim_patterns(ppath, patterns):
                 continue
             if not include_instances and (mesh.get("prototype_path") or mesh.get("instance_index") is not None):
+                continue
+            if skip_invisible and str(mesh.get("visibility") or "inherited").lower() == "invisible":
                 continue
             if allowed_purposes and str(mesh.get("purpose") or "default").lower() not in allowed_purposes:
                 continue
@@ -1016,6 +1880,10 @@ class MetrologicalInspectionMixin:
             item["world_points"] = world_pts
             item["aabb_min"] = bmin
             item["aabb_max"] = bmax
+            if "material_source" not in item:
+                item["material_source"] = "mesh_binding" if item.get("material_path") else "unbound"
+            if "geom_subsets" not in item:
+                item["geom_subsets"] = []
             filtered_meshes.append(item)
 
         if not filtered_meshes:
@@ -1027,6 +1895,7 @@ class MetrologicalInspectionMixin:
                     "lop_path": lop_path,
                     "prim_patterns": patterns,
                     "total_stage_meshes": total_meshes,
+                    "culled_mesh_count": int(raw.get("culled_mesh_count", 0)),
                     "purposes": list(allowed_purposes) if allowed_purposes else None,
                 },
                 suggestion="Check prim_patterns, USD hierarchy changes, purposes, and bounds filters.",
@@ -1041,13 +1910,19 @@ class MetrologicalInspectionMixin:
             c_copy["fingerprint"] = camera_calibration_fingerprint(c_copy)
             cameras.append(c_copy)
 
+        materials_out: Dict[str, Dict[str, Any]] = {}
+        for mp, mv in dict(raw.get("materials") or {}).items():
+            if isinstance(mv, dict):
+                pbr = _default_pbr_summary({**mv, **dict(mv.get("pbr_summary") or {})})
+                materials_out[str(mp)] = {**mv, "pbr_summary": pbr}
+
         rev_payload = {
             "meters_per_unit": float(raw.get("meters_per_unit", 1.0)),
             "up_axis": str(raw.get("up_axis", "Y")),
             "time_code": float(raw.get("time_code", 1.0)),
             "layer_hashes": dict(raw.get("layer_hashes") or {}),
             "meshes": [_mesh_topology_fingerprints(m) for m in filtered_meshes],
-            "materials": dict(raw.get("materials") or {}),
+            "materials": materials_out,
             "cameras": [{"usd_path": c["usd_path"], "fingerprint": c["fingerprint"]} for c in cameras],
         }
         scene_revision = hashlib.sha256(
@@ -1064,9 +1939,10 @@ class MetrologicalInspectionMixin:
             "prim_patterns": patterns,
             "mesh_count": len(filtered_meshes),
             "total_stage_meshes": total_meshes,
+            "culled_mesh_count": int(raw.get("culled_mesh_count", 0)),
             "meshes": filtered_meshes,
             "cameras": cameras,
-            "materials": dict(raw.get("materials") or {}),
+            "materials": materials_out,
             "frame_transform_applied": bool(raw.get("frame_transform_applied") or apply_frame_transform is not None),
             "coordinate_frame_id": coordinate_frame_id or raw.get("coordinate_frame_id"),
         }
@@ -1418,6 +2294,130 @@ class MetrologicalInspectionMixin:
     # Multi-AOV Inspection Passes & Pixel-to-USD Raycast Picking
     # ------------------------------------------------------------------
 
+    def _resolve_husk_bin(self) -> Optional[str]:
+        finder = getattr(self, "_find_houdini_bin", None)
+        if callable(finder):
+            try:
+                p = finder("husk")
+                if p:
+                    return str(p)
+            except Exception:
+                pass
+        return shutil.which("husk")
+
+    @staticmethod
+    def _build_karma_inspection_harness_usda(
+        base_stage_path: str,
+        camera_path: str,
+        width: int,
+        height: int,
+        samples: int,
+        output_exr_path: str,
+    ) -> str:
+        """Build an OpenUSD-valid hierarchical ``.usda`` render harness for Karma multi-AOV inspection."""
+        escaped_base = base_stage_path.replace("\\", "/")
+        escaped_out = output_exr_path.replace("\\", "/")
+        lines = [
+            "#usda 1.0",
+            "(",
+            '    doc = "HoudiniLens v3.1 Karma Multi-AOV Inspection Harness"',
+            f'    subLayers = [@{escaped_base}@]',
+            ")",
+            "",
+            'def Scope "Render"',
+            "{",
+            '    def RenderSettings "HoudiniLensSettings"',
+            "    {",
+            f"        rel camera = <{camera_path}>",
+            f"        int2 resolution = ({int(width)}, {int(height)})",
+            '        uniform token aspectRatioConformPolicy = "expandAperture"',
+            f"        rel products = [</Render/Products/Inspection>]",
+            f"        int karma:global:samplesperpixel = {max(1, int(samples))}",
+            '        bool karma:global:enable_mblur = false',
+            "    }",
+            "",
+            '    def Scope "Products"',
+            "    {",
+            '        def RenderProduct "Inspection"',
+            "        {",
+            f'            token productName = "{escaped_out}"',
+            '            token productType = "raster"',
+            f"            int2 resolution = ({int(width)}, {int(height)})",
+            "            rel orderedVars = [",
+            "                </Render/Products/Vars/Beauty>,",
+            "                </Render/Products/Vars/Albedo>,",
+            "                </Render/Products/Vars/DirectDiffuse>,",
+            "                </Render/Products/Vars/DirectSpecular>,",
+            "                </Render/Products/Vars/Emission>,",
+            "                </Render/Products/Vars/P>,",
+            "                </Render/Products/Vars/N>,",
+            "                </Render/Products/Vars/Depth>,",
+            "            ]",
+            "        }",
+            "",
+            '        def Scope "Vars"',
+            "        {",
+            '            def RenderVar "Beauty" {',
+            '                token dataType = "color4f"',
+            '                string sourceName = "C"',
+            '                token sourceType = "lpe"',
+            '                uniform string driver:parameters:aov:name = "Beauty"',
+            "            }",
+            '            def RenderVar "Albedo" {',
+            '                token dataType = "color3f"',
+            '                string sourceName = "C<RD>.*"',
+            '                token sourceType = "lpe"',
+            '                uniform string driver:parameters:aov:name = "Albedo"',
+            "            }",
+            '            def RenderVar "DirectDiffuse" {',
+            '                token dataType = "color3f"',
+            '                string sourceName = "CD.*L"',
+            '                token sourceType = "lpe"',
+            '                uniform string driver:parameters:aov:name = "DirectDiffuse"',
+            "            }",
+            '            def RenderVar "DirectSpecular" {',
+            '                token dataType = "color3f"',
+            '                string sourceName = "CS.*L"',
+            '                token sourceType = "lpe"',
+            '                uniform string driver:parameters:aov:name = "DirectSpecular"',
+            "            }",
+            '            def RenderVar "Emission" {',
+            '                token dataType = "color3f"',
+            '                string sourceName = "CE"',
+            '                token sourceType = "lpe"',
+            '                uniform string driver:parameters:aov:name = "Emission"',
+            "            }",
+            '            def RenderVar "P" {',
+            '                token dataType = "point3f"',
+            '                string sourceName = "P"',
+            '                token sourceType = "raw"',
+            '                uniform string driver:parameters:aov:name = "P"',
+            '                uniform string driver:parameters:aov:multiSampled = "false"',
+            '                uniform string driver:parameters:aov:filter = "closest"',
+            "            }",
+            '            def RenderVar "N" {',
+            '                token dataType = "normal3f"',
+            '                string sourceName = "N"',
+            '                token sourceType = "raw"',
+            '                uniform string driver:parameters:aov:name = "N"',
+            '                uniform string driver:parameters:aov:multiSampled = "false"',
+            '                uniform string driver:parameters:aov:filter = "closest"',
+            "            }",
+            '            def RenderVar "Depth" {',
+            '                token dataType = "float"',
+            '                string sourceName = "Pz"',
+            '                token sourceType = "raw"',
+            '                uniform string driver:parameters:aov:name = "Depth"',
+            '                uniform string driver:parameters:aov:multiSampled = "false"',
+            '                uniform string driver:parameters:aov:filter = "closest"',
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ]
+        return "\n".join(lines)
+
     def render_inspection_passes(
         self,
         lop_path: str,
@@ -1430,8 +2430,30 @@ class MetrologicalInspectionMixin:
         display_transform: str = "sRGB_2.2",
         light_dir: Sequence[float] = (0.5, 0.8, 0.4),
         light_intensity: float = 1.0,
+        renderer: str = "auto",
+        samples: int = 16,
+        karma_engine: str = "auto",
+        backend: str = "auto",
     ) -> Dict[str, Any]:
-        """Render synchronized linear multi-channel EXR AOVs + sRGB PNG + lookup table."""
+        """Render synchronized linear multi-channel EXR AOVs + sRGB PNG + subset-aware lookup table.
+
+        When ``renderer='karma'`` (or ``'auto'`` with a native USD stage and ``husk`` installed),
+        executes Karma off-thread for physically faithful MaterialX shading and fuses the output
+        with exact subset-resolved ``PrimID``/``InstanceID``/``MaterialID``/``SubsetID``/``FaceID`` buffers.
+        """
+        req_renderer = str(renderer or "auto").strip().lower()
+        _node, stage_obj = self._resolve_stage_obj(lop_path)
+        is_native_stage = not isinstance(stage_obj, dict) and not callable(getattr(stage_obj, "to_houdinilens_dict", None))
+        husk_bin = self._resolve_husk_bin() if req_renderer in {"auto", "karma"} else None
+        if req_renderer == "karma" and not husk_bin:
+            return failure(
+                "husk_unavailable",
+                "renderer='karma' requested, but SideFX 'husk' binary was not found.",
+                origin="houdini.metrology.render_inspection_passes",
+                suggestion="Pass renderer='diagnostic' for PBR GGX inspection or ensure Houdini bin/ is on PATH.",
+            )
+        use_karma = (req_renderer == "karma") or (req_renderer == "auto" and is_native_stage and bool(husk_bin))
+
         extracted = self.extract_composed_stage(lop_path, prim_patterns=prim_patterns)
         if extracted.get("status") == "error":
             return extracted
@@ -1443,7 +2465,7 @@ class MetrologicalInspectionMixin:
                 origin="houdini.metrology.render_inspection_passes",
             )
 
-        raycaster = SceneRaycaster(extracted)
+        raycaster = self._get_cached_raycaster(lop_path, extracted, backend=backend)
         w, h = int(width), int(height)
         n = w * h
         wt = _normalize_mat4(cam["world_transform"])
@@ -1457,51 +2479,55 @@ class MetrologicalInspectionMixin:
             "Clay.R": [0.0] * n, "Clay.G": [0.0] * n, "Clay.B": [0.0] * n,
             "Albedo.R": [0.0] * n, "Albedo.G": [0.0] * n, "Albedo.B": [0.0] * n,
             "DirectLight.R": [0.0] * n, "DirectLight.G": [0.0] * n, "DirectLight.B": [0.0] * n,
+            "Specular.R": [0.0] * n, "Specular.G": [0.0] * n, "Specular.B": [0.0] * n,
+            "Roughness": [0.0] * n, "Metallic": [0.0] * n,
             "Emission.R": [0.0] * n, "Emission.G": [0.0] * n, "Emission.B": [0.0] * n,
             "depth.Z": [0.0] * n,
             "P.x": [0.0] * n, "P.y": [0.0] * n, "P.z": [0.0] * n,
             "N.x": [0.0] * n, "N.y": [0.0] * n, "N.z": [0.0] * n,
-            "PrimID": [0] * n, "InstanceID": [0] * n, "MaterialID": [0] * n, "FaceID": [0] * n,
+            "PrimID": [0] * n, "InstanceID": [0] * n, "MaterialID": [0] * n, "SubsetID": [0] * n, "FaceID": [0] * n,
         }
         rgba = bytearray(n * 4)
 
+        origins: List[Vec3] = [eye] * n
+        dirs: List[Vec3] = []
         for y in range(h):
+            yn = -(y + 0.5 - h * 0.5) / focal_px
             for x in range(w):
-                idx = y * w + x
                 xn = (x + 0.5 - w * 0.5) / focal_px
-                yn = -(y + 0.5 - h * 0.5) / focal_px
-                d_world = _v_unit(_mat3_vec(rot, (xn, yn, -1.0)))
-                hit = raycaster.raycast(eye, d_world, max_dist=10000.0)
-                if hit is None:
-                    # Background alpha 0
-                    continue
-                nrm = tuple(hit["world_normal"])
-                ndotl = max(0.0, _v_dot(nrm, ldir))
-                lit = (0.18 + 0.82 * ndotl) * float(light_intensity)
-                alb = hit["albedo"]
-                emi = hit["emission"]
-                br = alb[0] * lit + emi[0]
-                bg = alb[1] * lit + emi[1]
-                bb = alb[2] * lit + emi[2]
+                dirs.append(_v_unit(_mat3_vec(rot, (xn, yn, -1.0))))
+        hits = raycaster.raycast_batch(origins, dirs, max_dist=10000.0)
 
-                ch["R"][idx], ch["G"][idx], ch["B"][idx], ch["A"][idx] = br, bg, bb, 1.0
-                ch["Clay.R"][idx] = ch["Clay.G"][idx] = ch["Clay.B"][idx] = 0.65 * lit
-                ch["Albedo.R"][idx], ch["Albedo.G"][idx], ch["Albedo.B"][idx] = alb[0], alb[1], alb[2]
-                ch["DirectLight.R"][idx] = ch["DirectLight.G"][idx] = ch["DirectLight.B"][idx] = lit
-                ch["Emission.R"][idx], ch["Emission.G"][idx], ch["Emission.B"][idx] = emi[0], emi[1], emi[2]
-                ch["depth.Z"][idx] = float(hit["distance"])
-                ch["P.x"][idx], ch["P.y"][idx], ch["P.z"][idx] = hit["world_pos"]
-                ch["N.x"][idx], ch["N.y"][idx], ch["N.z"][idx] = nrm
-                ch["PrimID"][idx] = int(hit["prim_id"])
-                ch["InstanceID"][idx] = int(hit["instance_id"])
-                ch["MaterialID"][idx] = int(hit["material_id"])
-                ch["FaceID"][idx] = int(hit["face_id"])
+        for idx, hit in enumerate(hits):
+            if hit is None:
+                continue
+            d_world = dirs[idx]
+            view_dir = (-d_world[0], -d_world[1], -d_world[2])
+            nrm = (float(hit["world_normal"][0]), float(hit["world_normal"][1]), float(hit["world_normal"][2]))
+            ndotl = max(0.0, _v_dot(nrm, ldir))
+            clay_lit = (0.18 + 0.82 * ndotl) * float(light_intensity)
+            pbr = hit.get("material_summary") or raycaster.material_id_to_pbr.get(int(hit["material_id"]), _default_pbr_summary())
+            (br, bg, bb), (dr, dg, db), (sr, sg, sb), (er, eg, eb) = _evaluate_pbr_ggx(
+                pbr, nrm, view_dir, ldir, float(light_intensity)
+            )
+            alb = pbr["albedo"]
 
-                off = idx * 4
-                rgba[off] = max(0, min(255, int(round((max(0.0, min(1.0, br)) ** (1.0 / 2.2)) * 255.0))))
-                rgba[off + 1] = max(0, min(255, int(round((max(0.0, min(1.0, bg)) ** (1.0 / 2.2)) * 255.0))))
-                rgba[off + 2] = max(0, min(255, int(round((max(0.0, min(1.0, bb)) ** (1.0 / 2.2)) * 255.0))))
-                rgba[off + 3] = 255
+            ch["R"][idx], ch["G"][idx], ch["B"][idx], ch["A"][idx] = br, bg, bb, 1.0
+            ch["Clay.R"][idx] = ch["Clay.G"][idx] = ch["Clay.B"][idx] = 0.65 * clay_lit
+            ch["Albedo.R"][idx], ch["Albedo.G"][idx], ch["Albedo.B"][idx] = float(alb[0]), float(alb[1]), float(alb[2])
+            ch["DirectLight.R"][idx], ch["DirectLight.G"][idx], ch["DirectLight.B"][idx] = dr, dg, db
+            ch["Specular.R"][idx], ch["Specular.G"][idx], ch["Specular.B"][idx] = sr, sg, sb
+            ch["Roughness"][idx] = float(pbr.get("roughness", 0.5))
+            ch["Metallic"][idx] = float(pbr.get("metallic", 0.0))
+            ch["Emission.R"][idx], ch["Emission.G"][idx], ch["Emission.B"][idx] = er, eg, eb
+            ch["depth.Z"][idx] = float(hit["distance"])
+            ch["P.x"][idx], ch["P.y"][idx], ch["P.z"][idx] = hit["world_pos"]
+            ch["N.x"][idx], ch["N.y"][idx], ch["N.z"][idx] = nrm
+            ch["PrimID"][idx] = int(hit["prim_id"])
+            ch["InstanceID"][idx] = int(hit["instance_id"])
+            ch["MaterialID"][idx] = int(hit["material_id"])
+            ch["SubsetID"][idx] = int(hit.get("subset_id", 0))
+            ch["FaceID"][idx] = int(hit["face_id"])
 
         out_dir = output_dir or tempfile.mkdtemp(prefix="houdinilens_inspect_")
         os.makedirs(out_dir, exist_ok=True)
@@ -1509,26 +2535,157 @@ class MetrologicalInspectionMixin:
         png_path = os.path.join(out_dir, "beauty_preview.png")
         lut_path = os.path.join(out_dir, "id_lookup_table.json")
 
+        renderer_used = "pbr_diagnostic"
+        karma_warning = None
+        if use_karma and husk_bin:
+            eng = str(karma_engine or "auto").strip().lower()
+            if eng == "auto":
+                eng = "cpu"
+                try:
+                    from .houdinilens_hardware import detect_hardware_profile
+                except ImportError:
+                    try:
+                        from houdinilens_hardware import detect_hardware_profile
+                    except ImportError:
+                        detect_hardware_profile = None  # type: ignore
+                if detect_hardware_profile is not None:
+                    prof = detect_hardware_profile(hou_module=self._metro_hou())
+                    eng = (prof.get("budget_gui_active") or {}).get("recommended_karma_engine", "cpu")
+            delegate = "BRAY_HdKarmaXPU" if eng in {"xpu", "gpu"} else "BRAY_HdKarma"
+            karma_tmp = tempfile.mkdtemp(prefix="houdinilens_karma_")
+            try:
+                base_usdc = os.path.join(karma_tmp, "stage_base.usdc")
+                harness_usda = os.path.join(karma_tmp, "harness.usda")
+                karma_exr = os.path.join(karma_tmp, "karma_raw.exr")
+                karma_scanline_exr = os.path.join(karma_tmp, "karma_scanline.exr")
+                if callable(getattr(stage_obj, "Export", None)):
+                    stage_obj.Export(base_usdc)
+                else:
+                    raise RuntimeError("Stage object does not support Export() for Karma husk rendering")
+                harness_text = self._build_karma_inspection_harness_usda(
+                    base_usdc, camera_path, w, h, int(samples), karma_exr
+                )
+                hval = validate_usda_syntax(harness_text)
+                if not hval.get("valid"):
+                    raise RuntimeError(f"Karma harness USDA invalid: {hval.get('error')}")
+                with open(harness_usda, "w", encoding="utf-8") as fh:
+                    fh.write(harness_text)
+
+                cmd = [
+                    husk_bin,
+                    "--renderer", delegate,
+                    "--pixel-samples", str(max(1, int(samples))),
+                    "--disable-motionblur",
+                    "--res", str(w), str(h),
+                    "--camera", camera_path,
+                    "--settings", "/Render/HoudiniLensSettings",
+                    "--output", karma_exr.replace("\\", "/"),
+                    harness_usda.replace("\\", "/"),
+                ]
+                bg_runner = getattr(self, "bg_runner", None)
+                if bg_runner is not None and callable(getattr(bg_runner, "run_subprocess", None)):
+                    rc, _so, se, cancelled = bg_runner.run_subprocess(cmd, timeout=180.0)
+                    if cancelled:
+                        raise RuntimeError("Karma inspection render cancelled")
+                    stderr_tail = (se or "")[-500:]
+                else:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    rc = proc.returncode
+                    stderr_tail = (proc.stderr or "")[-500:]
+                if rc != 0 or not os.path.isfile(karma_exr):
+                    raise RuntimeError(f"husk exited rc={rc}: {stderr_tail}")
+
+                read_target = karma_exr
+                hoiiotool = shutil.which("hoiiotool")
+                if hoiiotool:
+                    conv = subprocess.run(
+                        [hoiiotool, karma_exr, "--scanline", "--compression", "zips", "-o", karma_scanline_exr],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    if conv.returncode == 0 and os.path.isfile(karma_scanline_exr):
+                        read_target = karma_scanline_exr
+                k_exr = read_exr_channels(read_target)
+                kch = k_exr.get("channels") or {}
+                if k_exr.get("width") == w and k_exr.get("height") == h:
+                    for dst_name, src_cands in (
+                        ("R", ("R", "Beauty.R", "C.R")),
+                        ("G", ("G", "Beauty.G", "C.G")),
+                        ("B", ("B", "Beauty.B", "C.B")),
+                        ("A", ("A", "Beauty.A", "C.A")),
+                        ("Albedo.R", ("Albedo.R",)),
+                        ("Albedo.G", ("Albedo.G",)),
+                        ("Albedo.B", ("Albedo.B",)),
+                        ("DirectLight.R", ("DirectDiffuse.R", "DirectLight.R")),
+                        ("DirectLight.G", ("DirectDiffuse.G", "DirectLight.G")),
+                        ("DirectLight.B", ("DirectDiffuse.B", "DirectLight.B")),
+                        ("Specular.R", ("DirectSpecular.R", "Specular.R")),
+                        ("Specular.G", ("DirectSpecular.G", "Specular.G")),
+                        ("Specular.B", ("DirectSpecular.B", "Specular.B")),
+                        ("Emission.R", ("Emission.R",)),
+                        ("Emission.G", ("Emission.G",)),
+                        ("Emission.B", ("Emission.B",)),
+                    ):
+                        for sc in src_cands:
+                            if sc in kch and len(kch[sc]) == n:
+                                ch[dst_name] = [float(v) for v in kch[sc]]
+                                break
+                    renderer_used = f"karma_{eng}"
+            except Exception as exc:
+                if req_renderer == "karma":
+                    return failure(
+                        "karma_inspection_failed",
+                        f"Native Karma inspection render failed: {exc}",
+                        origin="houdini.metrology.render_inspection_passes",
+                    )
+                karma_warning = str(exc)
+            finally:
+                shutil.rmtree(karma_tmp, ignore_errors=True)
+
+        for idx in range(n):
+            if ch["A"][idx] <= 0.0 and ch["PrimID"][idx] == 0:
+                continue
+            off = idx * 4
+            rgba[off] = max(0, min(255, int(round((max(0.0, min(1.0, ch["R"][idx])) ** (1.0 / 2.2)) * 255.0))))
+            rgba[off + 1] = max(0, min(255, int(round((max(0.0, min(1.0, ch["G"][idx])) ** (1.0 / 2.2)) * 255.0))))
+            rgba[off + 2] = max(0, min(255, int(round((max(0.0, min(1.0, ch["B"][idx])) ** (1.0 / 2.2)) * 255.0))))
+            rgba[off + 3] = 255
+
+        materials_meta: Dict[str, Any] = {}
+        for mid, mpath in raycaster.material_id_to_path.items():
+            if not mpath:
+                continue
+            raw_m = (extracted.get("materials") or {}).get(mpath) or {}
+            materials_meta[mpath] = {
+                "pbr_summary": raycaster.material_id_to_pbr.get(mid, _default_pbr_summary()),
+                "textures": list(raw_m.get("textures") or []),
+            }
+
         lookup_table = {
             "scene_revision": extracted["scene_revision"],
             "camera_path": camera_path,
             "camera_fingerprint": cam["fingerprint"],
             "time_code": extracted["time_code"],
             "display_transform": display_transform,
+            "renderer_used": renderer_used,
+            "ray_backend": raycaster.backend_name,
             "prim_id_to_path": {str(k): v for k, v in raycaster.prim_id_to_path.items()},
             "instance_id_to_path": {str(k): v for k, v in raycaster.instance_id_to_path.items()},
             "material_id_to_path": {str(k): v for k, v in raycaster.material_id_to_path.items()},
+            "subset_id_to_path": {str(k): v for k, v in raycaster.subset_id_to_path.items()},
+            "materials": materials_meta,
         }
         channel_types = {
             "R": HALF, "G": HALF, "B": HALF, "A": HALF,
             "Clay.R": HALF, "Clay.G": HALF, "Clay.B": HALF,
             "Albedo.R": HALF, "Albedo.G": HALF, "Albedo.B": HALF,
             "DirectLight.R": HALF, "DirectLight.G": HALF, "DirectLight.B": HALF,
+            "Specular.R": HALF, "Specular.G": HALF, "Specular.B": HALF,
+            "Roughness": HALF, "Metallic": HALF,
             "Emission.R": HALF, "Emission.G": HALF, "Emission.B": HALF,
             "depth.Z": FLOAT,
             "P.x": FLOAT, "P.y": FLOAT, "P.z": FLOAT,
             "N.x": FLOAT, "N.y": FLOAT, "N.z": FLOAT,
-            "PrimID": UINT, "InstanceID": UINT, "MaterialID": UINT, "FaceID": UINT,
+            "PrimID": UINT, "InstanceID": UINT, "MaterialID": UINT, "SubsetID": UINT, "FaceID": UINT,
         }
         write_exr_channels(exr_path, w, h, ch, channel_types=channel_types, compression="zips", metadata=lookup_table)
         write_png_rgba(png_path, w, h, bytes(rgba))
@@ -1536,13 +2693,15 @@ class MetrologicalInspectionMixin:
             json.dump(lookup_table, fh, indent=2)
 
         render_digest = sha256_file(png_path)
-        return {
+        res = {
             "lop_path": lop_path,
             "camera_path": camera_path,
             "camera_fingerprint": cam["fingerprint"],
             "render_digest": render_digest,
             "scene_revision": extracted["scene_revision"],
             "display_transform": display_transform,
+            "renderer_used": renderer_used,
+            "ray_backend": raycaster.backend_name,
             "resolution": [w, h],
             "exr_path": exr_path,
             "png_path": png_path,
@@ -1550,6 +2709,9 @@ class MetrologicalInspectionMixin:
             "id_lookup_table": lookup_table,
             "channels": sorted(ch.keys()),
         }
+        if karma_warning:
+            res["karma_fallback_reason"] = karma_warning
+        return res
 
     def pick_viewport_pixel(
         self,
@@ -1562,13 +2724,15 @@ class MetrologicalInspectionMixin:
         id_lookup_table: Optional[Dict[str, Any]] = None,
         width: Optional[int] = None,
         height: Optional[int] = None,
+        backend: str = "auto",
     ) -> Dict[str, Any]:
-        """Resolve a 2D pixel ``(x, y)`` to 3D world pos, normal, USD prim, instance, and face_id."""
+        """Resolve a 2D pixel ``(x, y)`` to world pos, normal, USD prim, instance, subset-resolved material, and face_id."""
         if inspection_exr_path:
-            exr = read_exr_channels(
-                inspection_exr_path,
-                channel_names=["A", "depth.Z", "P.x", "P.y", "P.z", "N.x", "N.y", "N.z", "PrimID", "InstanceID", "MaterialID", "FaceID"],
-            )
+            exr_hdr_chans = [
+                "A", "depth.Z", "P.x", "P.y", "P.z", "N.x", "N.y", "N.z",
+                "PrimID", "InstanceID", "MaterialID", "SubsetID", "FaceID",
+            ]
+            exr = read_exr_channels(inspection_exr_path, channel_names=exr_hdr_chans)
             w, h = exr["width"], exr["height"]
             if not (0 <= int(x) < w and 0 <= int(y) < h):
                 raise ValueError(f"Pixel ({x}, {y}) out of range for {w}x{h}")
@@ -1581,8 +2745,16 @@ class MetrologicalInspectionMixin:
             prim_map = lut.get("prim_id_to_path") or {}
             inst_map = lut.get("instance_id_to_path") or {}
             mat_map = lut.get("material_id_to_path") or {}
+            sub_map = lut.get("subset_id_to_path") or {}
+            mats_meta = lut.get("materials") or {}
             iid = int(ch["InstanceID"][idx])
             mid = int(ch["MaterialID"][idx])
+            sid = int(ch["SubsetID"][idx]) if "SubsetID" in ch else 0
+            mat_path = str(mat_map.get(str(mid), "") or "")
+            geom_subset = str(sub_map.get(str(sid), "") or "") if sid > 0 else ""
+            mat_source = "geom_subset" if geom_subset else ("mesh_binding" if mat_path else "unbound")
+            mat_entry = mats_meta.get(mat_path) if mat_path else None
+            mat_summary = dict(mat_entry["pbr_summary"]) if (isinstance(mat_entry, dict) and "pbr_summary" in mat_entry) else (dict(mat_entry) if isinstance(mat_entry, dict) else None)
             return {
                 "hit": True,
                 "pixel": [int(x), int(y)],
@@ -1591,21 +2763,53 @@ class MetrologicalInspectionMixin:
                 "world_normal": [round(float(ch["N.x"][idx]), 5), round(float(ch["N.y"][idx]), 5), round(float(ch["N.z"][idx]), 5)],
                 "usd_prim": prim_map.get(str(pid), ""),
                 "instance_path": inst_map.get(str(iid), ""),
-                "material_path": mat_map.get(str(mid), ""),
+                "material_path": mat_path,
+                "geom_subset": geom_subset,
+                "material_source": mat_source,
+                "material_summary": mat_summary,
                 "face_id": int(ch["FaceID"][idx]),
+                "ray_backend": lut.get("ray_backend", "inspection_exr"),
                 "source": "inspection_exr",
             }
 
         if not lop_path or not camera_path:
             raise ValueError("Provide either inspection_exr_path or both lop_path and camera_path")
-        extracted = self.extract_composed_stage(lop_path)
+        _node, stage_obj = self._resolve_stage_obj(lop_path)
+        w = int(width or 128)
+        h = int(height or 72)
+
+        # Pre-resolve camera transform to enable C++ BBoxCache ray culling on native district stages.
+        query_rays: Optional[List[Tuple[Vec3, Vec3, float]]] = None
+        if not isinstance(stage_obj, dict) and not callable(getattr(stage_obj, "to_houdinilens_dict", None)):
+            try:
+                from pxr import Usd, UsdGeom  # type: ignore
+                c_prim = stage_obj.GetPrimAtPath(camera_path)
+                if c_prim and c_prim.IsValid() and c_prim.IsA(UsdGeom.Camera):
+                    tc = Usd.TimeCode.Default()
+                    cam_api = UsdGeom.Camera(c_prim)
+                    gf_m = UsdGeom.XformCache(tc).GetLocalToWorldTransform(c_prim)
+                    wt0 = [[float(gf_m[c][r]) for c in range(4)] for r in range(4)]
+                    eye0 = (wt0[0][3], wt0[1][3], wt0[2][3])
+                    rot0 = [[wt0[i][j] for j in range(3)] for i in range(3)]
+                    fpx0 = _camera_focal_px({
+                        "focal_length": float(cam_api.GetFocalLengthAttr().Get(tc) or 35.0),
+                        "horizontal_aperture": float(cam_api.GetHorizontalApertureAttr().Get(tc) or 36.0),
+                    }, w)
+                    xn0 = (float(x) + 0.5 - w * 0.5) / fpx0
+                    yn0 = -(float(y) + 0.5 - h * 0.5) / fpx0
+                    d0 = _v_unit(_mat3_vec(rot0, (xn0, yn0, -1.0)))
+                    query_rays = [(eye0, d0, 10000.0)]
+            except Exception:
+                query_rays = None
+
+        extracted = self.extract_composed_stage(lop_path, query_rays=query_rays, skip_invisible=True)
         if extracted.get("status") == "error":
+            if extracted.get("error", {}).get("code") == "missing_coverage" and query_rays:
+                return {"hit": False, "pixel": [int(x), int(y)], "source": "live_raycast", "culled_all": True}
             return extracted
         cam = next((c for c in extracted["cameras"] if c["usd_path"] == camera_path), None)
         if cam is None:
             raise ValueError(f"Camera not found: {camera_path}")
-        w = int(width or 128)
-        h = int(height or 72)
         wt = _normalize_mat4(cam["world_transform"])
         eye = (wt[0][3], wt[1][3], wt[2][3])
         rot = [[wt[i][j] for j in range(3)] for i in range(3)]
@@ -1613,9 +2817,10 @@ class MetrologicalInspectionMixin:
         xn = (float(x) + 0.5 - w * 0.5) / focal_px
         yn = -(float(y) + 0.5 - h * 0.5) / focal_px
         d_world = _v_unit(_mat3_vec(rot, (xn, yn, -1.0)))
-        hit = SceneRaycaster(extracted).raycast(eye, d_world, max_dist=10000.0)
+        raycaster = self._get_cached_raycaster(lop_path, extracted, backend=backend)
+        hit = raycaster.raycast(eye, d_world, max_dist=10000.0)
         if hit is None:
-            return {"hit": False, "pixel": [int(x), int(y)], "source": "live_raycast"}
+            return {"hit": False, "pixel": [int(x), int(y)], "ray_backend": raycaster.backend_name, "source": "live_raycast"}
         return {
             "hit": True,
             "pixel": [int(x), int(y)],
@@ -1625,7 +2830,11 @@ class MetrologicalInspectionMixin:
             "usd_prim": hit["usd_prim"],
             "instance_path": hit["instance_path"],
             "material_path": hit["material_path"],
+            "geom_subset": hit.get("geom_subset", ""),
+            "material_source": hit.get("material_source", "unbound"),
+            "material_summary": hit.get("material_summary"),
             "face_id": int(hit["face_id"]),
+            "ray_backend": raycaster.backend_name,
             "source": "live_raycast",
         }
 
@@ -1757,7 +2966,15 @@ class MetrologicalInspectionMixin:
             for edit in edits or []:
                 tgt = str(edit.get("prim_path") or "")
                 op = str(edit.get("op") or edit.get("type") or "").lower()
-                is_material_only = op in {"bind_material", "set_material_param", "material_override"}
+                is_material_only = op in {
+                    "bind_material",
+                    "bind_subset_material",
+                    "set_material_param",
+                    "set_shader_input",
+                    "connect_shader_input",
+                    "connect_output",
+                    "material_override",
+                }
                 if tgt in protected_paths or any(tgt.startswith(p + "/") for p in protected_paths):
                     if is_material_only and allow_materials:
                         continue
@@ -1910,6 +3127,7 @@ class MetrologicalInspectionMixin:
         manifest: Optional[Dict[str, Any]] = None,
         manifest_path: Optional[str] = None,
         manifest_id: Optional[str] = None,
+        backend: str = "auto",
     ) -> Dict[str, Any]:
         """Verify named protected prims AND scan the entire stage for volumetric/raycast intrusions."""
         self._ensure_protection_state()
@@ -1927,15 +3145,97 @@ class MetrologicalInspectionMixin:
                 origin="houdini.metrology.verify_scene_invariants",
             )
 
-        extracted = self.extract_composed_stage(lop_path)
-        if extracted.get("status") == "error":
-            return extracted
-        current_by_path = {str(m["usd_prim"]): m for m in extracted["meshes"]}
         expected_prims = dict(manifest.get("prims") or {})
         protected_set = set(expected_prims.keys())
         margin = float(manifest.get("clearance_margin_m", 0.05))
         allowed_neighbors = set(manifest.get("baseline_overlapping_prims") or [])
         violations: List[Dict[str, Any]] = []
+
+        _node, stage_obj = self._resolve_stage_obj(lop_path)
+        is_native_stage = not isinstance(stage_obj, dict) and not callable(getattr(stage_obj, "to_houdinilens_dict", None))
+
+        flat_rays: List[Tuple[str, Dict[str, Any]]] = []
+        for cam_path, rays in (manifest.get("camera_ray_signatures") or {}).items():
+            for r in rays:
+                flat_rays.append((cam_path, r))
+
+        if is_native_stage:
+            # Fast C++ BBoxCache volumetric intrusion pass across the ENTIRE district without unpacking geometry!
+            all_bounds = self._collect_stage_mesh_bounds(stage_obj)
+            intruders_seen: set[str] = set()
+            ray_candidates: set[str] = set()
+            prepped_rays: List[Tuple[Vec3, Vec3, float]] = []
+            for _cp, r in flat_rays:
+                d = _v_unit((float(r["direction"][0]), float(r["direction"][1]), float(r["direction"][2])))
+                if _v_norm(d) < 1e-12:
+                    continue
+                inv_d = (
+                    1.0 / d[0] if abs(d[0]) > 1e-12 else 1e30,
+                    1.0 / d[1] if abs(d[1]) > 1e-12 else 1e30,
+                    1.0 / d[2] if abs(d[2]) > 1e-12 else 1e30,
+                )
+                prepped_rays.append(((float(r["origin"][0]), float(r["origin"][1]), float(r["origin"][2])), inv_d, 10000.0))
+
+            for ppath, binfo in all_bounds.items():
+                if str(binfo.get("visibility") or "inherited").lower() == "invisible":
+                    continue
+                mbmin = tuple(binfo["aabb_min"])
+                mbmax = tuple(binfo["aabb_max"])
+                if ppath not in protected_set and ppath not in allowed_neighbors:
+                    for prot_path, exp in expected_prims.items():
+                        emin = (exp["aabb_min"][0] - margin, exp["aabb_min"][1] - margin, exp["aabb_min"][2] - margin)
+                        emax = (exp["aabb_max"][0] + margin, exp["aabb_max"][1] + margin, exp["aabb_max"][2] + margin)
+                        if _aabb_overlap(mbmin, mbmax, emin, emax):
+                            intruders_seen.add(ppath)
+                            break
+                if prepped_rays and any(_aabb_hit(mbmin, mbmax, ro, inv_rd, md) for ro, inv_rd, md in prepped_rays):
+                    ray_candidates.add(ppath)
+
+            needed_prims = sorted(protected_set | intruders_seen | ray_candidates)
+            extracted = self.extract_composed_stage(lop_path, prim_patterns=needed_prims) if needed_prims else {"meshes": [], "scene_revision": "", "culled_mesh_count": len(all_bounds)}
+            if extracted.get("status") == "error":
+                if extracted.get("error", {}).get("code") == "missing_coverage":
+                    extracted = {"meshes": [], "scene_revision": "", "culled_mesh_count": len(all_bounds)}
+                else:
+                    return extracted
+            current_by_path = {str(m["usd_prim"]): m for m in extracted["meshes"]}
+            for ppath in sorted(intruders_seen):
+                cur_mesh = current_by_path.get(ppath)
+                for prot_path, exp in expected_prims.items():
+                    emin = (exp["aabb_min"][0] - margin, exp["aabb_min"][1] - margin, exp["aabb_min"][2] - margin)
+                    emax = (exp["aabb_max"][0] + margin, exp["aabb_max"][1] + margin, exp["aabb_max"][2] + margin)
+                    binfo = all_bounds[ppath]
+                    if _aabb_overlap(tuple(binfo["aabb_min"]), tuple(binfo["aabb_max"]), emin, emax):
+                        violations.append({
+                            "type": "volumetric_intrusion_or_duplicate",
+                            "intruder_prim": ppath,
+                            "protected_prim": prot_path,
+                            "intruder_face_count": len(cur_mesh.get("face_vertex_counts") or []) if cur_mesh else 0,
+                        })
+                        break
+        else:
+            extracted = self.extract_composed_stage(lop_path)
+            if extracted.get("status") == "error":
+                return extracted
+            current_by_path = {str(m["usd_prim"]): m for m in extracted["meshes"]}
+            # Volumetric intrusion scan across ALL non-protected prims in fixture stage.
+            for ppath, cur_mesh in current_by_path.items():
+                if ppath in protected_set or ppath in allowed_neighbors:
+                    continue
+                if str(cur_mesh.get("visibility") or "inherited").lower() == "invisible":
+                    continue
+                mbmin, mbmax = tuple(cur_mesh["aabb_min"]), tuple(cur_mesh["aabb_max"])
+                for prot_path, exp in expected_prims.items():
+                    emin = (exp["aabb_min"][0] - margin, exp["aabb_min"][1] - margin, exp["aabb_min"][2] - margin)
+                    emax = (exp["aabb_max"][0] + margin, exp["aabb_max"][1] + margin, exp["aabb_max"][2] + margin)
+                    if _aabb_overlap(mbmin, mbmax, emin, emax):
+                        violations.append({
+                            "type": "volumetric_intrusion_or_duplicate",
+                            "intruder_prim": ppath,
+                            "protected_prim": prot_path,
+                            "intruder_face_count": len(cur_mesh.get("face_vertex_counts") or []),
+                        })
+                        break
 
         # 1. Exact protected prim identity, geometry, winding, visibility, purpose, displacement checks.
         for ppath, exp in expected_prims.items():
@@ -1953,30 +3253,13 @@ class MetrologicalInspectionMixin:
                         "actual": cur[field],
                     })
 
-        # 2. Volumetric intrusion scan across ALL non-protected prims in the stage!
-        for ppath, cur_mesh in current_by_path.items():
-            if ppath in protected_set or ppath in allowed_neighbors:
-                continue
-            if str(cur_mesh.get("visibility") or "inherited").lower() == "invisible":
-                continue
-            mbmin, mbmax = tuple(cur_mesh["aabb_min"]), tuple(cur_mesh["aabb_max"])
-            for prot_path, exp in expected_prims.items():
-                emin = (exp["aabb_min"][0] - margin, exp["aabb_min"][1] - margin, exp["aabb_min"][2] - margin)
-                emax = (exp["aabb_max"][0] + margin, exp["aabb_max"][1] + margin, exp["aabb_max"][2] + margin)
-                if _aabb_overlap(mbmin, mbmax, emin, emax):
-                    violations.append({
-                        "type": "volumetric_intrusion_or_duplicate",
-                        "intruder_prim": ppath,
-                        "protected_prim": prot_path,
-                        "intruder_face_count": len(cur_mesh.get("face_vertex_counts") or []),
-                    })
-                    break
-
-        # 3. Primary-ray occlusion guard (detects proxy shells / holdout masks blocking protected faces!).
-        raycaster = SceneRaycaster(extracted)
-        for cam_path, rays in (manifest.get("camera_ray_signatures") or {}).items():
-            for r in rays:
-                hit = raycaster.raycast(tuple(r["origin"]), tuple(r["direction"]), max_dist=10000.0)
+        # 3. Primary-ray occlusion guard via cached accelerated raycaster & raycast_batch!
+        raycaster = self._get_cached_raycaster(lop_path, extracted, backend=backend) if extracted.get("meshes") else SceneRaycaster({"meshes": []})
+        if flat_rays:
+            origins = [tuple(r["origin"]) for _cp, r in flat_rays]
+            dirs = [tuple(r["direction"]) for _cp, r in flat_rays]
+            hits = raycaster.raycast_batch(origins, dirs, max_dist=10000.0)
+            for (cam_path, r), hit in zip(flat_rays, hits):
                 if hit is None:
                     violations.append({
                         "type": "protected_ray_missed",
@@ -2004,7 +3287,9 @@ class MetrologicalInspectionMixin:
         return {
             "manifest_id": manifest.get("manifest_id"),
             "lop_path": lop_path,
-            "scene_revision": extracted["scene_revision"],
+            "scene_revision": extracted.get("scene_revision", ""),
+            "ray_backend": raycaster.backend_name,
+            "culled_mesh_count": int(extracted.get("culled_mesh_count", 0)),
             "passed": passed,
             "verdict": "pass" if passed else "fail",
             "violation_count": len(violations),
@@ -2032,10 +3317,23 @@ class MetrologicalInspectionMixin:
         """Sample full width along pedestrian waypoints for rails, curbs, drops, and low ceilings."""
         if len(waypoints) < 2:
             raise ValueError("waypoints must contain at least 2 points")
-        extracted = self.extract_composed_stage(lop_path, prim_patterns=prim_patterns)
+        pad_xz = float(route_width_m) * 0.5 + float(step_interval_m) + 1.0
+        xs = [float(p[0]) for p in waypoints]
+        ys = [float(p[1]) for p in waypoints]
+        zs = [float(p[2]) for p in waypoints]
+        corridor_bounds = {
+            "min": [min(xs) - pad_xz, min(ys) - 3.0, min(zs) - pad_xz],
+            "max": [max(xs) + pad_xz, max(ys) + float(min_headroom_m) + 3.0, max(zs) + pad_xz],
+        }
+        extracted = self.extract_composed_stage(
+            lop_path,
+            prim_patterns=prim_patterns,
+            bounds=corridor_bounds if not prim_patterns else None,
+            skip_invisible=True,
+        )
         if extracted.get("status") == "error":
             return extracted
-        raycaster = SceneRaycaster(extracted)
+        raycaster = self._get_cached_raycaster(lop_path, extracted)
         obstructions: List[Dict[str, Any]] = []
         sample_count = 0
         n_lat = max(3, int(lateral_samples))
@@ -2132,12 +3430,17 @@ class MetrologicalInspectionMixin:
         height: int = 384,
         prim_patterns: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
-        extracted = self.extract_composed_stage(lop_path, prim_patterns=prim_patterns)
-        if extracted.get("status") == "error":
-            return extracted
         origin: Vec3 = (float(plane_origin[0]), float(plane_origin[1]), float(plane_origin[2]))
         normal: Vec3 = _v_unit((float(plane_normal[0]), float(plane_normal[1]), float(plane_normal[2])))
-        segs = SceneRaycaster(extracted).slice_plane(origin, normal)
+        extracted = self.extract_composed_stage(
+            lop_path,
+            prim_patterns=prim_patterns,
+            query_plane=(origin, normal),
+            skip_invisible=True,
+        )
+        if extracted.get("status") == "error":
+            return extracted
+        segs = self._get_cached_raycaster(lop_path, extracted).slice_plane(origin, normal)
 
         up_ref: Vec3 = (0.0, 1.0, 0.0) if abs(normal[1]) < 0.9 else (0.0, 0.0, 1.0)
         u_axis = _v_unit(_v_cross(up_ref, normal))
@@ -2240,9 +3543,22 @@ class MetrologicalInspectionMixin:
     ) -> Dict[str, Any]:
         """Produce one Handoff Section 6.4 Finding v1.0 dict with independent confidences."""
         finding_id = f"find_{uuid.uuid4().hex[:8]}"
-        t_policy = evaluate_temporal_policy(reference, study_date=reference.get("study_date"))
-        temporal_status = reference.get("temporal_status") or t_policy["temporal_status"]
-        temporal_use = reference.get("use") or t_policy["use"]
+        is_benchmark_render = (
+            str(reference.get("kind") or "").strip().lower() == "benchmark_render"
+            or bool(reference.get("is_benchmark_render"))
+        )
+        reference_mode = "benchmark_render" if is_benchmark_render else "photographic_evidence"
+        if is_benchmark_render:
+            temporal_status = "benchmark_render"
+            temporal_use = "appearance_and_geometry"
+        else:
+            t_policy = evaluate_temporal_policy(reference, study_date=reference.get("study_date"))
+            temporal_status = reference.get("temporal_status") or t_policy["temporal_status"]
+            temporal_use = reference.get("use") or t_policy["use"]
+        if not is_benchmark_render:
+            cap_date_out = reference.get("capture_date") or t_policy.get("capture_date")
+        else:
+            cap_date_out = reference.get("capture_date")
         cam_fp = camera.get("fingerprint")
         held_rms = camera.get("held_out_reprojection_rms_px")
         cam_state = str(camera.get("state") or "approximate")
@@ -2264,9 +3580,10 @@ class MetrologicalInspectionMixin:
                 "stage": {"lop_path": lop_path, "time_code": time_code, "meters_per_unit": 1, "up_axis": "Y"},
                 "reference": {
                     "sha256": reference.get("sha256"),
-                    "capture_date": reference.get("capture_date") or t_policy.get("capture_date"),
+                    "capture_date": cap_date_out,
                     "temporal_status": temporal_status,
                     "use": temporal_use,
+                    "reference_mode": reference_mode,
                 },
                 "camera": {
                     "usd_path": camera.get("usd_path"),
@@ -2313,19 +3630,20 @@ class MetrologicalInspectionMixin:
                 {"detection": None, "camera": 0.0, "registration": None, "temporal": None, "correction": None},
             )
 
-        # Gate 2: Temporal evidence policy.
-        if temporal_status in {"quarantine", "review"}:
-            return _build(
-                "withheld", "withheld_temporal", f"temporal_{temporal_status}",
-                ["temporal_withheld"], "temporal_gate", temporal_status, None,
-                {"detection": measurements.get("detection_conf"), "camera": None, "registration": None, "temporal": 0.0, "correction": None},
-            )
-        if temporal_status == "context_only" and measurements.get("comparison_kind", "appearance") == "appearance":
-            return _build(
-                "withheld_context_only", "withheld_temporal", "temporal_context_only",
-                ["stable_context_only"], "temporal_gate", "appearance_cleared_undated_or_old", None,
-                {"detection": measurements.get("detection_conf"), "camera": 0.8 if cam_state == "calibrated" else 0.4, "registration": None, "temporal": 0.3, "correction": None},
-            )
+        # Gate 2: Temporal evidence policy (skipped ONLY for explicit synthetic benchmark_render comparisons).
+        if not is_benchmark_render:
+            if temporal_status in {"quarantine", "review"}:
+                return _build(
+                    "withheld", "withheld_temporal", f"temporal_{temporal_status}",
+                    ["temporal_withheld"], "temporal_gate", temporal_status, None,
+                    {"detection": measurements.get("detection_conf"), "camera": None, "registration": None, "temporal": 0.0, "correction": None},
+                )
+            if temporal_status == "context_only" and measurements.get("comparison_kind", "appearance") == "appearance":
+                return _build(
+                    "withheld_context_only", "withheld_temporal", "temporal_context_only",
+                    ["stable_context_only"], "temporal_gate", "appearance_cleared_undated_or_old", None,
+                    {"detection": measurements.get("detection_conf"), "camera": 0.8 if cam_state == "calibrated" else 0.4, "registration": None, "temporal": 0.3, "correction": None},
+                )
 
         # Gate 3: Camera calibration / projection alignment.
         edge_shift_px = float(measurements.get("edge_shift_px", 0.0))

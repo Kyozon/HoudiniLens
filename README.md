@@ -1,6 +1,6 @@
-# HoudiniLens v3.0
+# HoudiniLens v3.1
 
-HoudiniLens **v3.0.0** (protocol version **4**) builds on the **Hybrid Dual-Engine** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) architecture with **all 6 v3.0 pillars** and reality-to-USD spatial metrology — see [ARCHITECTURE_v3.md](docs/ARCHITECTURE_v3.md) and [USAGE_v3.0.md](docs/USAGE_v3.0.md).
+HoudiniLens **v3.1.0** (protocol version **5**) builds on the **Hybrid Dual-Engine** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) architecture with all 6 v3.0 pillars plus the **Pass 9I production upgrades** (OpenUSD-valid hierarchical `.usda` overlays, `UsdGeom.Subset` + instance-proxy binding resolution, MaterialX graph extraction, native Karma `husk` multi-AOV inspection, 4-tier Embree/C++/`numpy` acceleration, and verified sidecar/video capture-date provenance) — see [ARCHITECTURE_v3.md](docs/ARCHITECTURE_v3.md), [USAGE_v3.0.md](docs/USAGE_v3.0.md), and [AGENT_PLAYBOOK_v3.0.md](docs/AGENT_PLAYBOOK_v3.0.md).
 
 ```text
 MCP Client (Claude / Codex / Cursor / Gemini / Antigravity)
@@ -10,11 +10,11 @@ houdini_mcp_server.py (ToolsetRegistry · Wire isError · 9 Resources · 7 Promp
    ├──▶ Shared-Memory IPC & Pure-Python Multi-Channel OpenEXR v2 (UINT/HALF/FLOAT + ZIPS/ZIP)
    ├──▶ Live Houdini GUI (QSocketNotifier + hou.undos.group + live co-edit event diffs)
    │       ├── Subgraph Fork / Benchmark / Undo-Fused Merge (.cpio + JSON deltas)
-   │       ├── Reality-to-USD Metrology (BVH raycast, LM PnP, multi-AOV EXR, volumetric locks, causal reports)
-   │       ├── Modern H22 (Solaris USD composition/overlays, Copernicus PBR, packed APEX, PDG/TOPs)
+   │       ├── Reality-to-USD Metrology (Embree/hou C++/NumPy BVH, GeomSubset, Karma/GGX AOVs, BBoxCache)
+   │       ├── Modern H22 (OpenUSD-validated .usda overlays, MaterialX inspector, Copernicus, APEX, TOPs)
    │       ├── 4D Temporal (walk cameras, strided sim blowup guardrails, motion strips)
    │       └── Local HDA & Procedural Recipe Catalog (8 built-in + studio JSON recipes)
-   ├──▶ Pluggable Persistent CV Worker (MLX SAM 3.1 / DINOv2 / OCR + temporal quarantine policy)
+   ├──▶ Pluggable Persistent CV Worker (MLX SAM 3.1 / DINOv2 / OCR + PNG/sidecar/video provenance)
    └──▶ Warm Headless hython Worker Pool (Qt-free selectors event loop)
 ```
 
