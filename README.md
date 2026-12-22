@@ -1,21 +1,21 @@
-# HoudiniLens v2.0
+# HoudiniLens v3.0
 
-HoudiniLens v2.0 is a **Hybrid Dual-Engine** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) interface for SideFX Houdini (20.5 / 21 / 22+). It pairs an event-driven live Houdini GUI bridge (`<2ms` socket dispatch via `QSocketNotifier`) with an optional hardware-budgeted pool of warm headless `hython` workers and non-blocking cancellable `husk` subprocesses.
+HoudiniLens **v3.0.0** (protocol version **4**) builds on the **Hybrid Dual-Engine** [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) architecture with **all 6 v3.0 pillars** and reality-to-USD spatial metrology — see [ARCHITECTURE_v3.md](docs/ARCHITECTURE_v3.md) and [USAGE_v3.0.md](docs/USAGE_v3.0.md).
 
 ```text
 MCP Client (Claude / Codex / Cursor / Gemini / Antigravity)
-        │  stdio (full / compact / tool_search modes)
+        │  stdio · SSE · Streamable HTTP (POST /mcp · GET /events · GET /health)
         ▼
-houdini_mcp_server.py (ToolsetRegistry · Wire isError · Resources · Prompts)
-   ├──▶ Live Houdini GUI (QSocketNotifier + 25ms fallback + BG subprocess runner)
-   │       ├── Transactional Graph Patch v2 (nested, expressions, ramps, multiparms, delete)
-   │       ├── VEX / OpenCL GPU / Python / APEX Code Authoring + diagnostics
-   │       ├── Tiered Inspection, Cross-Network Dependency Tracer & Scene Auditor
-   │       ├── Vectorized Bulk Float Validation & perfMon Profiler
-   │       ├── HDA Lifecycle (package, promote, version, portability audit)
-   │       └── Viewport / Solaris Karma XPU (async off-thread husk) + Diff/Contact Sheets
+houdini_mcp_server.py (ToolsetRegistry · Wire isError · 9 Resources · 7 Prompts)
+   ├──▶ Shared-Memory IPC & Pure-Python Multi-Channel OpenEXR v2 (UINT/HALF/FLOAT + ZIPS/ZIP)
+   ├──▶ Live Houdini GUI (QSocketNotifier + hou.undos.group + live co-edit event diffs)
+   │       ├── Subgraph Fork / Benchmark / Undo-Fused Merge (.cpio + JSON deltas)
+   │       ├── Reality-to-USD Metrology (BVH raycast, LM PnP, multi-AOV EXR, volumetric locks, causal reports)
+   │       ├── Modern H22 (Solaris USD composition/overlays, Copernicus PBR, packed APEX, PDG/TOPs)
+   │       ├── 4D Temporal (walk cameras, strided sim blowup guardrails, motion strips)
+   │       └── Local HDA & Procedural Recipe Catalog (8 built-in + studio JSON recipes)
+   ├──▶ Pluggable Persistent CV Worker (MLX SAM 3.1 / DINOv2 / OCR + temporal quarantine policy)
    └──▶ Warm Headless hython Worker Pool (Qt-free selectors event loop)
-           └── Parallel Variant Sweeps & Clean-Room HDA Portability Tests
 ```
 
 ## Quick Start

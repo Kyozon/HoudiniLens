@@ -50,6 +50,15 @@ from houdinilens_vision import (
     compare_images as _local_compare_images,
     compose_contact_sheet as _local_contact_sheet,
 )
+from houdinilens_cv_worker import (
+    CVWorkerBridge as _CVWorkerBridge,
+    extract_video_frames as _local_extract_video_frames,
+    inventory_reference_images as _local_inventory_refs,
+)
+from houdinilens_recipes import (
+    BUILTIN_RECIPES as _BUILTIN_RECIPES,
+    search_recipes_and_hdas_local as _local_search_recipes,
+)
 
 # --- OPUS Imports and Setup ---
 import requests
@@ -460,6 +469,11 @@ class HoudiniConnection:
         "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
         "author_node_code", "configure_hda_interface", "update_hda_definition",
         "navigate_ui", "manage_scene",
+        "merge_subgraph_delta", "protect_scene_prims", "validate_revision",
+        "author_usd_overlay_layer", "patch_apex_graph", "execute_top_network",
+        "import_walk_trajectory_camera", "render_temporal_strip",
+        "render_inspection_passes", "save_subgraph_recipe",
+        "apply_subgraph_recipe", "solve_reference_camera",
     })
 
     def connect(self) -> bool:
@@ -653,9 +667,16 @@ TOOLSET_DESCRIPTIONS: Dict[str, str] = {
     "session": "Session capabilities, hardware profile, multi-session routing, and warm hython worker pool.",
     "inspect": "Token-efficient tiered inspection, dependency tracing, scene audits, and local docs search.",
     "graph": "Transactional graph patch kernel v2, legacy node edits, layout, flags, and undoable recovery.",
+    "coedit": "Live human-agent event tracking, graph diffing, undo-fused merging, and subgraph fork/benchmark.",
     "code": "First-class VEX, OpenCL GPU, Python SOP, and APEX code authoring with line diagnostics.",
     "hda": "Digital Asset inspection, packaging, parameter promotion, versioning, and portability audits.",
-    "solaris": "Solaris LOP USD stage inspection, MaterialX parameter/port edits, and Karma XPU previews.",
+    "solaris": "Solaris LOP USD stage inspection, composition debugging, overlay sublayers, MaterialX, and Karma XPU.",
+    "metrology": "Reality-to-USD calibration, multi-AOV EXR passes, raycast picking, volumetric locks, route/section checks, and causal reports.",
+    "copernicus": "Copernicus 2D/3D GPU COP network inspection and PBR layer validation.",
+    "apex": "Packed APEX rig graph inspection, type-safe patching, and pose deformation testing.",
+    "tops": "PDG / TOPs network inspection and cooperative work-item execution.",
+    "temporal": "4D time-sampled walk cameras, strided simulation blowup guardrails, and motion strips.",
+    "recipes": "Local HDA and reusable procedural subgraph recipe catalog indexing, search, save, and apply.",
     "vision": "Viewport capture, single/quad/turntable renders, diff heatmaps, and labeled contact sheets.",
     "validation": "Cook diagnostics, vectorized geometry integrity checks, assertions, and performance profiling.",
     "jobs": "Async job queue status, cancellation (including OS subprocess termination), and operation ledger.",
@@ -2180,6 +2201,811 @@ async def call_toolset_tool(ctx: Context, tool_name: str, arguments: Dict[str, A
 
 
 # -------------------------------------------------------------------
+# HoudiniLens v3.0 Tools (Co-Edit, CV, Metrology, Modern H22, Temporal, Recipes)
+# -------------------------------------------------------------------
+
+_cv_worker_bridge = _CVWorkerBridge()
+
+
+@mcp.tool()
+def subscribe_live_events(
+    ctx: Context,
+    scope_path: str = "/obj",
+    track_selection: bool = True,
+    track_hip: bool = True,
+    track_node_changes: bool = True,
+) -> dict:
+    """Subscribe to live human UI edits, selection changes, and HIP events under scope_path."""
+    return _send_houdini("subscribe_live_events", {
+        "scope_path": scope_path,
+        "track_selection": track_selection,
+        "track_hip": track_hip,
+        "track_node_changes": track_node_changes,
+    })
+
+
+@mcp.tool()
+def poll_live_events(
+    ctx: Context,
+    since_cursor: int = 0,
+    include_graph_diff: bool = True,
+    scope_path: str = None,
+    advance_baseline: bool = True,
+) -> dict:
+    """Poll human edits, selection changes, and structured graph diffs since the last cursor."""
+    return _send_houdini("poll_live_events", {
+        "since_cursor": since_cursor,
+        "include_graph_diff": include_graph_diff,
+        "scope_path": scope_path,
+        "advance_baseline": advance_baseline,
+    })
+
+
+@mcp.tool()
+def export_subgraph_delta(
+    ctx: Context,
+    scope_path: str,
+    node_paths: list[str] = None,
+    output_dir: str = None,
+    capture_boundary_geo: bool = True,
+) -> dict:
+    """Export a portable subgraph delta JSON (plus .cpio and boundary .bgeo.sc when available)."""
+    return _send_houdini("export_subgraph_delta", {
+        "scope_path": scope_path,
+        "node_paths": node_paths,
+        "output_dir": output_dir,
+        "capture_boundary_geo": capture_boundary_geo,
+    })
+
+
+@mcp.tool()
+def fork_and_benchmark_subgraph(
+    ctx: Context,
+    scope_path: str,
+    branches: list[dict],
+    node_paths: list[str] = None,
+    validate_node_name: str = None,
+    expectations: dict = None,
+) -> dict:
+    """Fork a subgraph into isolated temporary subnets, benchmark branches, and rank winners without touching the live graph."""
+    return _send_houdini("fork_and_benchmark_subgraph", {
+        "scope_path": scope_path,
+        "branches": branches,
+        "node_paths": node_paths,
+        "validate_node_name": validate_node_name,
+        "expectations": expectations,
+    }, timeout=300.0)
+
+
+@mcp.tool()
+def merge_subgraph_delta(
+    ctx: Context,
+    scope_path: str,
+    delta: dict,
+    expected_revision: str,
+    clear_existing_targets: bool = True,
+    undo_label: str = "HoudiniLens: Merge Subgraph",
+    authorization: dict = None,
+) -> dict:
+    """Atomically merge a chosen subgraph delta into scope_path inside one Ctrl+Z undo group."""
+    return _send_houdini("merge_subgraph_delta", {
+        "scope_path": scope_path,
+        "delta": delta,
+        "expected_revision": expected_revision,
+        "clear_existing_targets": clear_existing_targets,
+        "undo_label": undo_label,
+        "authorization": authorization,
+    })
+
+
+@mcp.tool()
+def inventory_reference_images(
+    ctx: Context,
+    photo_root: str,
+    sources_csv: str = None,
+    study_date: str = None,
+    max_age_days: int = 730,
+) -> dict:
+    """Recursively inventory reference photographs with SHA-256 hashes, EXIF metadata, and temporal quarantine policy."""
+    try:
+        return success(_local_inventory_refs(photo_root, sources_csv=sources_csv, study_date=study_date, max_age_days=max_age_days))
+    except Exception as exc:
+        return failure("inventory_failed", str(exc), origin="mcp.cv.inventory")
+
+
+@mcp.tool()
+def extract_video_frames(
+    ctx: Context,
+    video_path_or_dir: str,
+    output_dir: str,
+    fps: float = None,
+    every_n: int = 1,
+    provenance: str = None,
+) -> dict:
+    """Exhaustively extract or index video frames with monotonic timestamps, dimensions, and SHA-256 manifests."""
+    try:
+        res = _local_extract_video_frames(video_path_or_dir, output_dir, fps=fps, every_n=every_n, provenance=provenance)
+        return res if isinstance(res, dict) and res.get("status") == "error" else success(res)
+    except Exception as exc:
+        return failure("extract_frames_failed", str(exc), origin="mcp.cv.extract_video_frames")
+
+
+@mcp.tool()
+def segment_reference_images(
+    ctx: Context,
+    image_paths: list[str],
+    vocabulary: list[str] = None,
+    worker_mode: str = "auto",
+    cached_replies: dict = None,
+) -> dict:
+    """Segment reference images via persistent CV worker with strict completeness and SHA-256 receipt checking."""
+    try:
+        return success(_cv_worker_bridge.segment_reference_images(
+            image_paths, vocabulary=vocabulary, worker_mode=worker_mode, cached_replies=cached_replies,
+        ))
+    except Exception as exc:
+        return failure("segmentation_failed", str(exc), origin="mcp.cv.segment")
+
+
+@mcp.tool()
+def recognize_architectural_text(
+    ctx: Context,
+    image_paths: list[str],
+    languages: list[str] = None,
+    worker_mode: str = "auto",
+    cached_replies: dict = None,
+) -> dict:
+    """Run bilingual OCR through the persistent CV worker with Unicode normalization and receipt checking."""
+    try:
+        return success(_cv_worker_bridge.recognize_architectural_text(
+            image_paths, languages=languages or ["zh-Hans", "en"], worker_mode=worker_mode, cached_replies=cached_replies,
+        ))
+    except Exception as exc:
+        return failure("ocr_failed", str(exc), origin="mcp.cv.ocr")
+
+
+@mcp.tool()
+def extract_composed_stage(
+    ctx: Context,
+    lop_path: str,
+    prim_patterns: list[str] = None,
+    collections: list[str] = None,
+    purposes: list[str] = None,
+    bounds: dict = None,
+    include_instances: bool = True,
+    time_code: float = None,
+) -> dict:
+    """Extract composed USD meshes and cameras with configurable prim patterns and empty-coverage protection."""
+    return _send_houdini("extract_composed_stage", {
+        "lop_path": lop_path,
+        "prim_patterns": prim_patterns,
+        "collections": collections,
+        "purposes": purposes,
+        "bounds": bounds,
+        "include_instances": include_instances,
+        "time_code": time_code,
+    })
+
+
+@mcp.tool()
+def index_scene_cameras(ctx: Context, lop_path: str, prim_patterns: list[str] = None) -> dict:
+    """List Solaris cameras with calibration fingerprints distinct from render digests."""
+    return _send_houdini("index_scene_cameras", {"lop_path": lop_path, "prim_patterns": prim_patterns})
+
+
+@mcp.tool()
+def match_reference_cameras(
+    ctx: Context,
+    lop_path: str,
+    references: list[dict],
+    min_edge_score: float = 0.70,
+    min_margin: float = 0.04,
+) -> dict:
+    """Batch-independent 1-to-1 reference-to-camera matching verified by 3D projected depth edges."""
+    return _send_houdini("match_reference_cameras", {
+        "lop_path": lop_path,
+        "references": references,
+        "min_edge_score": min_edge_score,
+        "min_margin": min_margin,
+    })
+
+
+@mcp.tool()
+def generate_camera_candidates(
+    ctx: Context,
+    lop_path: str,
+    target_center: list[float],
+    radius: float = 15.0,
+    eye_height: float = 1.65,
+    azimuth_count: int = 8,
+    focal_length: float = 35.0,
+) -> dict:
+    """Generate occlusion-tested candidate camera poses around a target world center."""
+    return _send_houdini("generate_camera_candidates", {
+        "lop_path": lop_path,
+        "target_center": target_center,
+        "radius": radius,
+        "eye_height": eye_height,
+        "azimuth_count": azimuth_count,
+        "focal_length": focal_length,
+    })
+
+
+@mcp.tool()
+def solve_reference_camera(
+    ctx: Context,
+    correspondences_3d_2d: list[dict],
+    width: int,
+    height: int,
+    seed_camera: dict = None,
+    refine_focal: bool = True,
+    max_rms_px: float = 4.0,
+    min_inliers: int = 6,
+) -> dict:
+    """Solve 3D-2D PnP camera pose and focal length with held-out reprojection RMS validation."""
+    return _send_houdini("solve_reference_camera", {
+        "correspondences_3d_2d": correspondences_3d_2d,
+        "width": width,
+        "height": height,
+        "seed_camera": seed_camera,
+        "refine_focal": refine_focal,
+        "max_rms_px": max_rms_px,
+        "min_inliers": min_inliers,
+    })
+
+
+@mcp.tool()
+def render_inspection_passes(
+    ctx: Context,
+    lop_path: str,
+    camera_path: str,
+    width: int = 128,
+    height: int = 72,
+    output_dir: str = None,
+    prim_patterns: list[str] = None,
+) -> dict:
+    """Render synchronized linear multi-channel EXR AOVs (Beauty/Clay/Albedo/Depth/P/N/IDs) and revision-pinned lookup table."""
+    return _send_houdini("render_inspection_passes", {
+        "lop_path": lop_path,
+        "camera_path": camera_path,
+        "width": width,
+        "height": height,
+        "output_dir": output_dir,
+        "prim_patterns": prim_patterns,
+    }, timeout=180.0)
+
+
+@mcp.tool()
+def pick_viewport_pixel(
+    ctx: Context,
+    x: int,
+    y: int,
+    lop_path: str = None,
+    camera_path: str = None,
+    inspection_exr_path: str = None,
+    id_lookup_table: dict = None,
+) -> dict:
+    """Map pixel (x, y) to exact world position, normal, USD prim path, instance, material, and original face_id."""
+    return _send_houdini("pick_viewport_pixel", {
+        "x": x,
+        "y": y,
+        "lop_path": lop_path,
+        "camera_path": camera_path,
+        "inspection_exr_path": inspection_exr_path,
+        "id_lookup_table": id_lookup_table,
+    })
+
+
+@mcp.tool()
+def reconstruct_reference_cloud(ctx: Context, observations: list[dict], registered_frame: bool = False) -> dict:
+    """Fuse posed depth samples while tagging provenance and quarantining uncalibrated local reliefs."""
+    return _send_houdini("reconstruct_reference_cloud", {
+        "observations": observations,
+        "registered_frame": registered_frame,
+    })
+
+
+@mcp.tool()
+def register_point_cloud(
+    ctx: Context,
+    source_points: list[list[float]],
+    target_anchors: list[list[float]],
+    allow_scale: bool = True,
+) -> dict:
+    """Align a local point cloud to USD world anchors via Umeyama/Kabsch 3D similarity registration."""
+    return _send_houdini("register_point_cloud", {
+        "source_points": source_points,
+        "target_anchors": target_anchors,
+        "allow_scale": allow_scale,
+    })
+
+
+@mcp.tool()
+def compare_scene_geometry(
+    ctx: Context,
+    lop_path: str,
+    cloud_points: list[list[float]],
+    tolerance_m: float = 0.25,
+) -> dict:
+    """Measure metric point-to-surface residuals attributed per USD prim."""
+    return _send_houdini("compare_scene_geometry", {
+        "lop_path": lop_path,
+        "cloud_points": cloud_points,
+        "tolerance_m": tolerance_m,
+    })
+
+
+@mcp.tool()
+def protect_scene_prims(
+    ctx: Context,
+    lop_path: str,
+    prim_paths: list[str],
+    manifest_path: str = None,
+    manifest_id: str = None,
+    allow_material_edits: bool = True,
+    clearance_margin_m: float = 0.05,
+    replace_existing: bool = False,
+    authorization: dict = None,
+) -> dict:
+    """Freeze geometry, topology, winding, volumetric envelope, and ray-visibility locks for protected USD prims."""
+    return _send_houdini("protect_scene_prims", {
+        "lop_path": lop_path,
+        "prim_paths": prim_paths,
+        "manifest_path": manifest_path,
+        "manifest_id": manifest_id,
+        "allow_material_edits": allow_material_edits,
+        "clearance_margin_m": clearance_margin_m,
+        "replace_existing": replace_existing,
+        "authorization": authorization,
+    })
+
+
+@mcp.tool()
+def verify_scene_invariants(
+    ctx: Context,
+    lop_path: str,
+    manifest: dict = None,
+    manifest_path: str = None,
+    manifest_id: str = None,
+) -> dict:
+    """Verify protected prim fingerprints AND detect volumetric/raycast intrusions introduced under unrelated prim paths."""
+    return _send_houdini("verify_scene_invariants", {
+        "lop_path": lop_path,
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+        "manifest_id": manifest_id,
+    })
+
+
+@mcp.tool()
+def inspect_pedestrian_routes(
+    ctx: Context,
+    lop_path: str,
+    waypoints: list[list[float]],
+    route_width_m: float = 3.0,
+    lateral_samples: int = 7,
+    step_interval_m: float = 0.5,
+    min_headroom_m: float = 2.4,
+    max_step_riser_m: float = 0.22,
+) -> dict:
+    """Sample full pedestrian corridor widths for rails, curbs, elevation drops, and low headroom with prim attribution."""
+    return _send_houdini("inspect_pedestrian_routes", {
+        "lop_path": lop_path,
+        "waypoints": waypoints,
+        "route_width_m": route_width_m,
+        "lateral_samples": lateral_samples,
+        "step_interval_m": step_interval_m,
+        "min_headroom_m": min_headroom_m,
+        "max_step_riser_m": max_step_riser_m,
+    })
+
+
+@mcp.tool()
+def extract_scene_section(
+    ctx: Context,
+    lop_path: str,
+    plane_origin: list[float],
+    plane_normal: list[float],
+    output_png_path: str = None,
+    width: int = 512,
+    height: int = 384,
+) -> dict:
+    """Slice composed stage triangles along a plane and return 2D metric polylines plus optional annotated section PNG."""
+    return _send_houdini("extract_scene_section", {
+        "lop_path": lop_path,
+        "plane_origin": plane_origin,
+        "plane_normal": plane_normal,
+        "output_png_path": output_png_path,
+        "width": width,
+        "height": height,
+    })
+
+
+@mcp.tool()
+def compare_scene_appearance(
+    ctx: Context,
+    scene_revision: str,
+    reference: dict,
+    camera: dict,
+    target: dict,
+    measurements: dict,
+    expected_camera_fingerprint: str = None,
+    worker_complete: bool = True,
+    protected: bool = False,
+) -> dict:
+    """Run causal appearance comparison (completeness -> temporal -> camera -> occlusion -> lettering/geometry -> albedo/lighting)."""
+    return _send_houdini("compare_scene_appearance", {
+        "scene_revision": scene_revision,
+        "reference": reference,
+        "camera": camera,
+        "target": target,
+        "measurements": measurements,
+        "expected_camera_fingerprint": expected_camera_fingerprint,
+        "worker_complete": worker_complete,
+        "protected": protected,
+    })
+
+
+@mcp.tool()
+def classify_discrepancies(
+    ctx: Context,
+    scene_revision: str,
+    reference: dict,
+    camera: dict,
+    target: dict,
+    measurements: dict,
+    expected_camera_fingerprint: str = None,
+    worker_complete: bool = True,
+    protected: bool = False,
+) -> dict:
+    """Emit a Finding Schema v1.0 record with independent confidences and automatic_approval=false."""
+    return _send_houdini("classify_discrepancies", {
+        "scene_revision": scene_revision,
+        "reference": reference,
+        "camera": camera,
+        "target": target,
+        "measurements": measurements,
+        "expected_camera_fingerprint": expected_camera_fingerprint,
+        "worker_complete": worker_complete,
+        "protected": protected,
+    })
+
+
+@mcp.tool()
+def generate_inspection_report(
+    ctx: Context,
+    findings: list[dict],
+    failed_jobs: int = 0,
+    abstained_cameras: int = 0,
+    total_references: int = None,
+    invariant_result: dict = None,
+) -> dict:
+    """Aggregate findings into explicit epistemic buckets (never passes on empty/withheld reports)."""
+    return _send_houdini("generate_inspection_report", {
+        "findings": findings,
+        "failed_jobs": failed_jobs,
+        "abstained_cameras": abstained_cameras,
+        "total_references": total_references,
+        "invariant_result": invariant_result,
+    })
+
+
+@mcp.tool()
+def validate_revision(
+    ctx: Context,
+    lop_path: str,
+    expected_scene_revision: str,
+    proposed_overlay_edits: list[dict],
+    authorization: dict = None,
+    manifest: dict = None,
+    manifest_path: str = None,
+    prior_findings: list[dict] = None,
+) -> dict:
+    """Validate explicitly authorized overlay edits, enforce protected locks, re-verify invariants, and invalidate stale findings."""
+    return _send_houdini("validate_revision", {
+        "lop_path": lop_path,
+        "expected_scene_revision": expected_scene_revision,
+        "proposed_overlay_edits": proposed_overlay_edits,
+        "authorization": authorization,
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+        "prior_findings": prior_findings,
+    })
+
+
+@mcp.tool()
+def inspect_usd_composition(
+    ctx: Context,
+    lop_path: str,
+    prim_path: str = "/",
+    attribute_name: str = None,
+    time_code: float = None,
+) -> dict:
+    """Inspect Solaris USD layer stack, composition arcs, winning opinions, variant sets, and collections."""
+    return _send_houdini("inspect_usd_composition", {
+        "lop_path": lop_path,
+        "prim_path": prim_path,
+        "attribute_name": attribute_name,
+        "time_code": time_code,
+    })
+
+
+@mcp.tool()
+def author_usd_overlay_layer(
+    ctx: Context,
+    lop_path: str,
+    layer_save_path: str,
+    edits: list[dict],
+    attach_sublayer: bool = True,
+    authorization: dict = None,
+    undo_label: str = "HoudiniLens: USD Overlay",
+) -> dict:
+    """Write a reversible .usda overlay sublayer respecting protected-geometry locks."""
+    return _send_houdini("author_usd_overlay_layer", {
+        "lop_path": lop_path,
+        "layer_save_path": layer_save_path,
+        "edits": edits,
+        "attach_sublayer": attach_sublayer,
+        "authorization": authorization,
+        "undo_label": undo_label,
+    })
+
+
+@mcp.tool()
+def inspect_copernicus_network(ctx: Context, cop_net_path: str) -> dict:
+    """Inspect Copernicus 2D/3D GPU COP nodes, layers, resolutions, and OpenCL flags."""
+    return _send_houdini("inspect_copernicus_network", {"cop_net_path": cop_net_path})
+
+
+@mcp.tool()
+def validate_copernicus_layer(
+    ctx: Context,
+    cop_node_path: str,
+    layer_name: str = "C",
+    channel_role: str = "auto",
+    expectations: dict = None,
+    preview_png_path: str = None,
+) -> dict:
+    """Validate PBR albedo energy, tangent-space normals, roughness/metallic range, and NaNs on a Copernicus layer."""
+    return _send_houdini("validate_copernicus_layer", {
+        "cop_node_path": cop_node_path,
+        "layer_name": layer_name,
+        "channel_role": channel_role,
+        "expectations": expectations,
+        "preview_png_path": preview_png_path,
+    })
+
+
+@mcp.tool()
+def inspect_apex_graph(
+    ctx: Context,
+    node_path: str,
+    packed_prim_name: str = None,
+    detail: str = "standard",
+) -> dict:
+    """Inspect packed APEX rig graphs, ports, wires, promoted parameters, and type mismatches."""
+    return _send_houdini("inspect_apex_graph", {
+        "node_path": node_path,
+        "packed_prim_name": packed_prim_name,
+        "detail": detail,
+    })
+
+
+@mcp.tool()
+def patch_apex_graph(
+    ctx: Context,
+    node_path: str,
+    operations: list[dict],
+    packed_prim_name: str = None,
+    verify_cook: bool = True,
+    undo_label: str = "HoudiniLens: Patch APEX Graph",
+) -> dict:
+    """Atomically patch a packed APEX graph with port type-compatibility checks and rollback."""
+    return _send_houdini("patch_apex_graph", {
+        "node_path": node_path,
+        "operations": operations,
+        "packed_prim_name": packed_prim_name,
+        "verify_cook": verify_cook,
+        "undo_label": undo_label,
+    })
+
+
+@mcp.tool()
+def evaluate_apex_rig_poses(
+    ctx: Context,
+    node_path: str,
+    test_poses: list[dict],
+    rest_volume_tol: float = 0.35,
+    max_edge_stretch_ratio: float = 3.0,
+) -> dict:
+    """Evaluate test poses on an APEX rig for NaN points, volume collapse, and extreme edge stretch."""
+    return _send_houdini("evaluate_apex_rig_poses", {
+        "node_path": node_path,
+        "test_poses": test_poses,
+        "rest_volume_tol": rest_volume_tol,
+        "max_edge_stretch_ratio": max_edge_stretch_ratio,
+    })
+
+
+@mcp.tool()
+def inspect_top_network(
+    ctx: Context,
+    top_net_path: str,
+    include_work_items: bool = True,
+    max_items_per_node: int = 50,
+) -> dict:
+    """Inspect PDG / TOPs node graph, work-item state tallies, outputs, and failed item logs."""
+    return _send_houdini("inspect_top_network", {
+        "top_net_path": top_net_path,
+        "include_work_items": include_work_items,
+        "max_items_per_node": max_items_per_node,
+    })
+
+
+@mcp.tool()
+def execute_top_network(
+    ctx: Context,
+    top_node_path: str,
+    generate_only: bool = False,
+    dirty_first: bool = False,
+    wait: bool = True,
+    timeout_s: float = 300.0,
+) -> dict:
+    """Generate or cook a PDG / TOPs graph and return structured work-item diagnostics."""
+    return _send_houdini("execute_top_network", {
+        "top_node_path": top_node_path,
+        "generate_only": generate_only,
+        "dirty_first": dirty_first,
+        "wait": wait,
+        "timeout_s": timeout_s,
+    }, timeout=max(float(timeout_s) + 15.0, 60.0))
+
+
+@mcp.tool()
+def import_walk_trajectory_camera(
+    ctx: Context,
+    target_parent_path: str,
+    poses: list[dict],
+    camera_name: str = "walk_cam",
+    fps: float = 24.0,
+    max_gap_s: float = 1.0,
+    frame_transform_4x4: list[list[float]] = None,
+    parent_has_frame_transform: bool = False,
+) -> dict:
+    """Import a 4D time-sampled walk trajectory camera with tracking-gap reporting and double-transform protection."""
+    return _send_houdini("import_walk_trajectory_camera", {
+        "target_parent_path": target_parent_path,
+        "poses": poses,
+        "camera_name": camera_name,
+        "fps": fps,
+        "max_gap_s": max_gap_s,
+        "frame_transform_4x4": frame_transform_4x4,
+        "parent_has_frame_transform": parent_has_frame_transform,
+    })
+
+
+@mcp.tool()
+def validate_simulation(
+    ctx: Context,
+    node_path: str,
+    frames: list[int] = None,
+    start_frame: int = 1,
+    end_frame: int = 48,
+    stride: int = 8,
+    max_velocity: float = 250.0,
+    max_bbox_growth_ratio: float = 8.0,
+    max_volume_drift_pct: float = 35.0,
+    max_vdb_ram_mb: float = 4096.0,
+    ground_y: float = None,
+    abort_on_blowup: bool = True,
+) -> dict:
+    """Run strided temporal simulation checks catching NaN, velocity, bbox, volume drift, VDB RAM, and tunneling blowups."""
+    return _send_houdini("validate_simulation", {
+        "node_path": node_path,
+        "frames": frames,
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "stride": stride,
+        "max_velocity": max_velocity,
+        "max_bbox_growth_ratio": max_bbox_growth_ratio,
+        "max_volume_drift_pct": max_volume_drift_pct,
+        "max_vdb_ram_mb": max_vdb_ram_mb,
+        "ground_y": ground_y,
+        "abort_on_blowup": abort_on_blowup,
+    }, timeout=300.0)
+
+
+@mcp.tool()
+def render_temporal_strip(
+    ctx: Context,
+    frames: list[int],
+    camera_path: str = None,
+    lop_path: str = None,
+    columns: int = 4,
+    tile_width: int = 320,
+    tile_height: int = 240,
+    output_path: str = None,
+):
+    """Render sampled frames into one labeled temporal motion-strip PNG and detect frozen simulations."""
+    resp = _send_houdini("render_temporal_strip", {
+        "frames": frames,
+        "camera_path": camera_path,
+        "lop_path": lop_path,
+        "columns": columns,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "output_path": output_path,
+    }, timeout=300.0)
+    return _image_tool_result(resp)
+
+
+@mcp.tool()
+def index_hda_catalog(ctx: Context, extra_dirs: list[str] = None) -> dict:
+    """Index loaded Houdini HDAs, $HOUDINI_PATH/otls libraries, and saved studio recipes."""
+    return _send_houdini("index_hda_catalog", {"extra_dirs": extra_dirs})
+
+
+@mcp.tool()
+def search_recipes_and_hdas(
+    ctx: Context,
+    query: str,
+    context: str = None,
+    limit: int = 10,
+) -> dict:
+    """Search built-in H21/H22 procedural recipes, saved studio recipes, and indexed HDAs."""
+    resp = _send_houdini("search_recipes_and_hdas", {"query": query, "context": context, "limit": limit})
+    if resp.get("status") == "success":
+        return resp
+    return success(_local_search_recipes(query, context=context, limit=limit))
+
+
+@mcp.tool()
+def save_subgraph_recipe(
+    ctx: Context,
+    recipe_id: str,
+    title: str,
+    scope_path: str,
+    node_paths: list[str] = None,
+    description: str = "",
+    tags: list[str] = None,
+    context: str = "Sop",
+) -> dict:
+    """Save a validated live subgraph as a normalized portable JSON recipe."""
+    return _send_houdini("save_subgraph_recipe", {
+        "recipe_id": recipe_id,
+        "title": title,
+        "scope_path": scope_path,
+        "node_paths": node_paths,
+        "description": description,
+        "tags": tags,
+        "context": context,
+    })
+
+
+@mcp.tool()
+def apply_subgraph_recipe(
+    ctx: Context,
+    recipe_id: str,
+    target_scope_path: str,
+    expected_revision: str,
+    name_prefix: str = "",
+    position_offset: list[float] = None,
+    parameter_overrides: dict = None,
+    undo_label: str = None,
+) -> dict:
+    """Instantiate a built-in or saved procedural recipe atomically inside one undo group."""
+    return _send_houdini("apply_subgraph_recipe", {
+        "recipe_id": recipe_id,
+        "target_scope_path": target_scope_path,
+        "expected_revision": expected_revision,
+        "name_prefix": name_prefix,
+        "position_offset": position_offset or [0.0, 0.0],
+        "parameter_overrides": parameter_overrides,
+        "undo_label": undo_label,
+    })
+
+
+# -------------------------------------------------------------------
 # MCP Resources (UE 5.9 pattern: read-only live URIs)
 # -------------------------------------------------------------------
 
@@ -2218,6 +3044,24 @@ def resource_skill(skill_name: str) -> str:
         return handle.read()
 
 
+@mcp.resource("houdini://events/recent", mime_type="application/json")
+def resource_recent_events() -> str:
+    return json.dumps(_send_houdini("get_recent_live_events", {"limit": 50}), indent=2)
+
+
+@mcp.resource("houdini://protection/manifests", mime_type="application/json")
+def resource_protection_manifests() -> str:
+    resp = _send_houdini("get_session_capabilities")
+    if resp.get("status") != "success":
+        return json.dumps({"manifests": [], "error": resp.get("error")}, indent=2)
+    return json.dumps({"session": resp["result"].get("extension_version"), "note": "Use verify_scene_invariants or protect_scene_prims for manifest inspection."}, indent=2)
+
+
+@mcp.resource("houdini://recipes/catalog", mime_type="application/json")
+def resource_recipes_catalog() -> str:
+    return json.dumps(_local_search_recipes("", limit=50), indent=2)
+
+
 # -------------------------------------------------------------------
 # MCP Prompts (reusable production workflow templates)
 # -------------------------------------------------------------------
@@ -2227,7 +3071,7 @@ def prompt_procedural_build(goal: str, scope_path: str = "/obj/asset") -> str:
     return (
         f"Build in Houdini scope `{scope_path}`: {goal}\n"
         "1. Call `get_session_capabilities`, `get_hardware_profile`, and `inspect_network(path=scope_path, output_format='compact_text')`.\n"
-        "2. Discover node types/docs with `list_node_types` and `search_houdini_docs`.\n"
+        "2. Check reusable recipes first via `search_recipes_and_hdas`, then `list_node_types` and `search_houdini_docs`.\n"
         "3. Call `get_graph_revision` and submit a single `apply_graph_patch` (use `allow_nested=True` for subnets).\n"
         "4. Author VEX/OpenCL via `author_node_code(..., auto_create_ch_parms=True, verify=True)`.\n"
         "5. Queue `validate_node` and `capture_viewport_screenshot` via `start_houdini_job` / `get_job_result`.\n"
@@ -2250,7 +3094,7 @@ def prompt_vex_opencl_kernel(spec: str, parent_path: str = "/obj/geo1", target: 
 def prompt_solaris_lookdev(lop_path: str, look_goal: str) -> str:
     return (
         f"Lookdev `{lop_path}`: {look_goal}\n"
-        "1. Call `inspect_solaris_stage(lop_path)` and `get_hardware_profile`.\n"
+        "1. Call `inspect_solaris_stage(lop_path)`, `inspect_usd_composition(lop_path)`, and `get_hardware_profile`.\n"
         "2. Batch-edit shaders with `set_material_parameters` and named ports with `connect_vop_named`.\n"
         "3. Preview with `render_solaris_preview(lop_path=lop_path, engine='auto', queued=True)`.\n"
         "4. Diff before/after with `compare_renders` and report SSIM/PSNR alongside visual observations."
@@ -2266,6 +3110,38 @@ def prompt_hda_release(subnet_path: str, type_name: str, library_path: str) -> s
         "3. Promote artist controls with `configure_hda_interface(..., bind_children=True)`.\n"
         "4. Run `verify_hda_portability(..., use_worker=True)` in a clean headless worker.\n"
         "5. Run `sweep_variants` with `build_contact_sheet=True` across boundary seeds."
+    )
+
+
+@mcp.prompt(name="reality_metrology_audit", description="Audit a Solaris USD stage against calibrated photography without unauthorized edits.")
+def prompt_reality_metrology_audit(lop_path: str, photo_root: str) -> str:
+    return (
+        f"Audit Solaris stage `{lop_path}` against `{photo_root}`:\n"
+        "1. Inventory references with `inventory_reference_images` (preserve temporal quarantine/context_only gates).\n"
+        "2. Extract stage coverage with `extract_composed_stage` and verify protected locks with `verify_scene_invariants`.\n"
+        "3. Match/solve cameras via `match_reference_cameras` or `solve_reference_camera` (held-out RMS < 4px).\n"
+        "4. Render synchronized EXR AOVs via `render_inspection_passes`, attribute defects with `pick_viewport_pixel`.\n"
+        "5. Emit causal findings with `classify_discrepancies` and `generate_inspection_report` (keep automatic_approval=false)."
+    )
+
+
+@mcp.prompt(name="simulation_guardrail", description="Run strided temporal blowup checks and motion-strip visual verification on a simulation.")
+def prompt_simulation_guardrail(node_path: str, start_frame: int = 1, end_frame: int = 48) -> str:
+    return (
+        f"Validate simulation `{node_path}` frames {start_frame}..{end_frame}:\n"
+        "1. Run `validate_simulation(node_path=node_path, start_frame=start_frame, end_frame=end_frame, stride=8, abort_on_blowup=True)`.\n"
+        "2. If it fails early, apply solver_hints before caching.\n"
+        "3. Render a labeled `render_temporal_strip` and verify frozen_simulation_detected is false."
+    )
+
+
+@mcp.prompt(name="copernicus_pbr_lookdev", description="Inspect and PBR-validate Copernicus GPU texture layers.")
+def prompt_copernicus_pbr_lookdev(cop_net_path: str) -> str:
+    return (
+        f"Audit Copernicus network `{cop_net_path}`:\n"
+        "1. Call `inspect_copernicus_network(cop_net_path)`.\n"
+        "2. Run `validate_copernicus_layer` on Albedo (`albedo`), Normal (`normal_tangent`), and Roughness (`roughness`).\n"
+        "3. Fix any energy-range, negative-Z normal, NaN, or constant flat-buffer violations."
     )
 
 
@@ -2308,6 +3184,12 @@ _TOOLSET_ASSIGNMENTS: List[tuple[str, str, str, bool, bool]] = [
     ("layout_graph", "graph", "write", False, True),
     ("set_flags", "graph", "write", False, True),
     ("set_material", "graph", "write", False, False),
+    # v3.0 Pillar 2: coedit
+    ("subscribe_live_events", "coedit", "write", False, True),
+    ("poll_live_events", "coedit", "read", False, True),
+    ("export_subgraph_delta", "coedit", "read", False, True),
+    ("fork_and_benchmark_subgraph", "coedit", "execute", False, True),
+    ("merge_subgraph_delta", "coedit", "write", False, True),
     ("author_node_code", "code", "write", False, False),
     ("inspect_hda", "hda", "read", False, True),
     ("create_hda_from_subnet", "hda", "write", False, False),
@@ -2315,9 +3197,50 @@ _TOOLSET_ASSIGNMENTS: List[tuple[str, str, str, bool, bool]] = [
     ("update_hda_definition", "hda", "write", False, False),
     ("verify_hda_portability", "hda", "read", False, True),
     ("inspect_solaris_stage", "solaris", "read", False, True),
+    ("inspect_usd_composition", "solaris", "read", False, True),
+    ("author_usd_overlay_layer", "solaris", "write", False, False),
     ("set_material_parameters", "solaris", "write", False, False),
     ("connect_vop_named", "solaris", "write", False, True),
     ("render_solaris_preview", "solaris", "execute", False, True),
+    # v3.0 Pillar 3: metrology & CV
+    ("inventory_reference_images", "metrology", "read", False, True),
+    ("extract_video_frames", "metrology", "execute", False, False),
+    ("segment_reference_images", "metrology", "read", False, True),
+    ("recognize_architectural_text", "metrology", "read", False, True),
+    ("extract_composed_stage", "metrology", "read", False, True),
+    ("index_scene_cameras", "metrology", "read", False, True),
+    ("match_reference_cameras", "metrology", "read", False, True),
+    ("generate_camera_candidates", "metrology", "read", False, True),
+    ("solve_reference_camera", "metrology", "execute", False, True),
+    ("render_inspection_passes", "metrology", "execute", False, True),
+    ("pick_viewport_pixel", "metrology", "read", False, True),
+    ("reconstruct_reference_cloud", "metrology", "execute", False, True),
+    ("register_point_cloud", "metrology", "execute", False, True),
+    ("compare_scene_geometry", "metrology", "read", False, True),
+    ("protect_scene_prims", "metrology", "write", False, False),
+    ("verify_scene_invariants", "metrology", "read", False, True),
+    ("inspect_pedestrian_routes", "metrology", "read", False, True),
+    ("extract_scene_section", "metrology", "read", False, True),
+    ("compare_scene_appearance", "metrology", "read", False, True),
+    ("classify_discrepancies", "metrology", "read", False, True),
+    ("generate_inspection_report", "metrology", "read", False, True),
+    ("validate_revision", "metrology", "write", False, False),
+    # v3.0 Pillar 4: copernicus, apex, tops
+    ("inspect_copernicus_network", "copernicus", "read", False, True),
+    ("validate_copernicus_layer", "copernicus", "read", False, True),
+    ("inspect_apex_graph", "apex", "read", False, True),
+    ("patch_apex_graph", "apex", "write", False, False),
+    ("evaluate_apex_rig_poses", "apex", "execute", False, True),
+    ("inspect_top_network", "tops", "read", False, True),
+    ("execute_top_network", "tops", "execute", False, False),
+    # v3.0 Pillar 5 & 6: temporal & recipes
+    ("import_walk_trajectory_camera", "temporal", "write", False, False),
+    ("validate_simulation", "temporal", "execute", False, True),
+    ("render_temporal_strip", "temporal", "execute", False, True),
+    ("index_hda_catalog", "recipes", "execute", False, True),
+    ("search_recipes_and_hdas", "recipes", "read", False, True),
+    ("save_subgraph_recipe", "recipes", "write", False, False),
+    ("apply_subgraph_recipe", "recipes", "write", False, False),
     ("capture_viewport_screenshot", "vision", "execute", False, True),
     ("render_single_view", "vision", "execute", False, True),
     ("render_quad_views", "vision", "execute", False, True),
@@ -2369,6 +3292,7 @@ _COMPACT_TOOL_NAMES = frozenset({
     "inspect_network",
     "trace_dependencies",
     "search_houdini_docs",
+    "search_recipes_and_hdas",
     "list_node_types",
     "get_node_type_schema",
     "apply_graph_patch",
@@ -2431,15 +3355,132 @@ def apply_tool_mode(mode: str = "full", *, enable_opus: Optional[bool] = None) -
 apply_tool_mode(_TOOL_MODE, enable_opus=_ENABLE_OPUS)
 
 
-def main():
-    """Run the MCP server on stdio."""
+def build_http_asgi_app():
+    """Build a native Streamable HTTP + SSE ASGI router over Starlette (mcp==1.4.1 compatible)."""
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, StreamingResponse
+    from starlette.routing import Route
+
+    async def health(_request: Request):
+        return JSONResponse({
+            "status": "ok",
+            "name": "HoudiniLens",
+            "version": "3.0.0",
+            "protocol_version": 4,
+            "tool_mode": _TOOL_MODE,
+            "exposed_tool_count": len(mcp._tool_manager.list_tools()),
+        })
+
+    async def events_sse(_request: Request):
+        async def _gen():
+            resp = _send_houdini("get_recent_live_events", {"limit": 20})
+            yield f"event: live_events\ndata: {json.dumps(resp)}\n\n"
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    async def mcp_jsonrpc(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                status_code=400,
+            )
+        req_id = body.get("id")
+        method = str(body.get("method") or "")
+        params = dict(body.get("params") or {})
+
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                    "serverInfo": {"name": "HoudiniLens", "version": "3.0.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                tools = await mcp.list_tools()
+                result = {"tools": [t.model_dump(mode="json", exclude_none=True) for t in tools]}
+            elif method == "tools/call":
+                tool_name = str(params.get("name") or "")
+                arguments = dict(params.get("arguments") or {})
+                try:
+                    content = await mcp.call_tool(tool_name, arguments)
+                    result = {
+                        "content": [c.model_dump(mode="json", exclude_none=True) for c in content],
+                        "isError": False,
+                    }
+                except ToolError as exc:
+                    result = {
+                        "content": [{"type": "text", "text": str(exc)}],
+                        "isError": True,
+                    }
+            elif method == "resources/list":
+                resources = await mcp.list_resources()
+                result = {"resources": [r.model_dump(mode="json", exclude_none=True) for r in resources]}
+            elif method == "resources/read":
+                uri = str(params.get("uri") or "")
+                data = await mcp.read_resource(uri)
+                if isinstance(data, str):
+                    result = {"contents": [{"uri": uri, "text": data}]}
+                else:
+                    result = {"contents": [{"uri": uri, "text": str(data)}]}
+            elif method == "prompts/list":
+                prompts = await mcp.list_prompts()
+                result = {"prompts": [p.model_dump(mode="json", exclude_none=True) for p in prompts]}
+            elif method == "prompts/get":
+                pname = str(params.get("name") or "")
+                pargs = dict(params.get("arguments") or {})
+                prompt_res = await mcp.get_prompt(pname, pargs)
+                result = prompt_res.model_dump(mode="json", exclude_none=True)
+            else:
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+                    status_code=200,
+                )
+            return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": result})
+        except Exception as exc:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}},
+                status_code=200,
+            )
+
+    return Starlette(routes=[
+        Route("/health", health, methods=["GET"]),
+        Route("/events", events_sse, methods=["GET"]),
+        Route("/mcp", mcp_jsonrpc, methods=["POST"]),
+    ])
+
+
+def main(argv: Optional[List[str]] = None):
+    """Run the MCP server on stdio, SSE, or native Streamable HTTP."""
+    import argparse
+    parser = argparse.ArgumentParser(description="HoudiniLens v3.0 MCP bridge")
+    parser.add_argument("--transport", default=os.getenv("HOUDINILENS_TRANSPORT", "stdio"), choices=["stdio", "sse", "streamable-http"])
+    parser.add_argument("--http-host", default=os.getenv("HOUDINILENS_HTTP_HOST", "127.0.0.1"))
+    parser.add_argument("--http-port", type=int, default=int(os.getenv("HOUDINILENS_HTTP_PORT", "8765")))
+    args = parser.parse_args(argv)
+
     if not _ENABLE_OPUS:
         logger.info("OPUS tools disabled (set HOUDINILENS_ENABLE_OPUS=1 or configure RapidAPI in urls.env to enable).")
-    logger.info("HoudiniLens v2.0 starting in tool_mode=%s (%d tools exposed).", _TOOL_MODE, len(mcp._tool_manager.list_tools()))
+    logger.info(
+        "HoudiniLens v3.0 starting (transport=%s, tool_mode=%s, %d tools exposed).",
+        args.transport,
+        _TOOL_MODE,
+        len(mcp._tool_manager.list_tools()),
+    )
     logger.info(f"Langchain available: {LANGCHAIN_AVAILABLE}")
-    mcp.run()
+    if args.transport == "streamable-http":
+        import uvicorn
+        uvicorn.run(build_http_asgi_app(), host=args.http_host, port=args.http_port)
+    elif args.transport == "sse":
+        mcp.run(transport="sse")
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":
     main()
+
 

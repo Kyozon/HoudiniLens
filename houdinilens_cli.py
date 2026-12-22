@@ -62,7 +62,7 @@ def build_doctor_report(port: int = 9877) -> Dict[str, Any]:
     except ImportError:
         mcp_installed = False
     return {
-        "houdinilens_version": "2.0.0",
+        "houdinilens_version": "3.0.0",
         "repo_root": str(REPO_ROOT),
         "python": sys.version.split()[0],
         "mcp_package_installed": mcp_installed,
@@ -139,17 +139,38 @@ def generate_client_config(
     *,
     tool_mode: str = "full",
     port: int = 9877,
+    transport: str = "stdio",
+    http_port: int = 8765,
     repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     root = str(Path(repo_root or REPO_ROOT).resolve())
     client_key = client.strip().lower()
+    if transport == "streamable-http":
+        http_entry = {
+            "url": f"http://127.0.0.1:{int(http_port)}/mcp",
+            "transport": "streamable-http",
+        }
+        if client_key == "codex":
+            toml = (
+                "[mcp_servers.houdinilens]\n"
+                f'url = "http://127.0.0.1:{int(http_port)}/mcp"\n'
+            )
+            return {"format": "toml", "config": toml}
+        if client_key == "vscode":
+            return {"format": "json", "config": {"servers": {"houdinilens": {"type": "http", "url": http_entry["url"]}}}}
+        return {"format": "json", "config": {"mcpServers": {"houdinilens": http_entry}}}
+
     env_block = {
         "HOUDINILENS_PORT": str(int(port)),
         "HOUDINILENS_TOOL_MODE": tool_mode,
     }
+    args = ["--directory", root, "run", "python", "houdini_mcp_server.py"]
+    if transport == "sse":
+        args += ["--transport", "sse"]
+        env_block["HOUDINILENS_TRANSPORT"] = "sse"
     entry = {
         "command": "uv",
-        "args": ["--directory", root, "run", "python", "houdini_mcp_server.py"],
+        "args": args,
         "env": env_block,
     }
     if client_key in {"claude-code", "claude-desktop", "cursor", "gemini", "antigravity"}:
@@ -176,7 +197,7 @@ def generate_client_config(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="houdinilens",
-        description="HoudiniLens v2.0 management CLI",
+        description="HoudiniLens v3.0 management CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -200,6 +221,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_cfg.add_argument("--tool-mode", default="full", choices=["full", "compact", "tool_search"])
     p_cfg.add_argument("--port", type=int, default=9877)
+    p_cfg.add_argument("--transport", default="stdio", choices=["stdio", "sse", "streamable-http"])
+    p_cfg.add_argument("--http-port", type=int, default=8765)
     p_cfg.add_argument("--write", default=None, help="Optional file path to write the config.")
 
     p_sess = sub.add_parser("sessions", help="List or prune registered Houdini sessions.")
@@ -244,6 +267,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.client,
             tool_mode=args.tool_mode,
             port=args.port,
+            transport=args.transport,
+            http_port=args.http_port,
         )
         text = (
             json.dumps(generated["config"], indent=2) + "\n"

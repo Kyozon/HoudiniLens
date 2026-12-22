@@ -912,10 +912,10 @@ class GraphPatchMixin:
         }[flag]
         getattr(node, method)(value)
 
-    def _undo_group(self, h):
+    def _undo_group(self, h, label=None):
         undos = getattr(h, "undos", None)
         if undos is not None and hasattr(undos, "group"):
-            return undos.group("HoudiniLens graph patch")
+            return undos.group(str(label or "HoudiniLens graph patch"))
         return contextlib.nullcontext()
 
     def _rollback_journal(self, journal):
@@ -995,8 +995,8 @@ class GraphPatchMixin:
         return errors
 
     @contextlib.contextmanager
-    def _patch_undo_group(self, h, journal, rollback_result):
-        with self._undo_group(h):
+    def _patch_undo_group(self, h, journal, rollback_result, label=None):
+        with self._undo_group(h, label=label):
             try:
                 yield
             except Exception:
@@ -1053,6 +1053,8 @@ class GraphPatchMixin:
         idempotency_key=None,
         dry_run=False,
         allow_nested=False,
+        undo_label=None,
+        authorization=None,
     ):
         operation_id = str(uuid.uuid4())
         payload = json.dumps(
@@ -1111,6 +1113,8 @@ class GraphPatchMixin:
                 }
                 return self._finish_patch(result, idempotency_key, payload_hash)
             planned = self._preflight(scope, operations, allow_nested=allow_nested)
+            if hasattr(self, "_check_graph_patch_protection"):
+                self._check_graph_patch_protection(scope_path, planned, authorization=authorization)
         except Exception as exc:
             result = {
                 "state": "preflight_failed",
@@ -1135,9 +1139,15 @@ class GraphPatchMixin:
         changed = []
         aliases = {}
         rollback_holder = []
+        effective_undo_label = str(undo_label or f"HoudiniLens Patch: {scope_path}")
+        has_undo_group = bool(
+            h is not None
+            and getattr(h, "undos", None) is not None
+            and callable(getattr(h.undos, "group", None))
+        )
         previous_update = self._manual_update(h) if h is not None else None
         try:
-            with self._patch_undo_group(h, journal, rollback_holder):
+            with self._patch_undo_group(h, journal, rollback_holder, label=effective_undo_label):
                 for item in planned:
                     op = item["op"]
                     if op == "create":
@@ -1447,6 +1457,8 @@ class GraphPatchMixin:
                 "changed_paths": list(dict.fromkeys(changed)),
                 "recovery": "journaled",
             }
+            if has_undo_group:
+                result["undo_group"] = effective_undo_label
         except Exception as exc:
             rollback_errors = rollback_holder
             recovered_revision = self._safe_revision(scope_path, depth=rev_depth)

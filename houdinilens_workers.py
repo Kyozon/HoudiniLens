@@ -630,17 +630,16 @@ class HythonWorkerPool:
                     raise TimeoutError("Timed out waiting for an idle hython worker")
                 self._cond.wait(timeout=min(0.25, remaining))
 
-    def execute_task(
+    def _execute_on_borrowed_worker(
         self,
+        worker: _WorkerHandle,
         cmd_type: str,
         params: Optional[Dict[str, Any]] = None,
         *,
         timeout: float = 120.0,
         cancel_event: Optional[threading.Event] = None,
-        respawn_on_crash: bool = True,
-    ) -> Dict[str, Any]:
-        """Execute a single command on an idle warm worker, respawning if crashed."""
-        worker = self._borrow_worker(timeout=timeout, cancel_event=cancel_event)
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Run one RPC against an already-borrowed worker handle and report crash state."""
         needs_respawn = False
         try:
             response = send_framed_rpc(
@@ -662,31 +661,69 @@ class HythonWorkerPool:
                 worker.completed_tasks += 1
             if isinstance(response, dict):
                 response.setdefault("worker_id", worker.worker_id)
+            return response, needs_respawn
+        except Exception:
+            worker.failed_tasks += 1
+            raise
+
+    def _release_borrowed_worker(
+        self,
+        worker: _WorkerHandle,
+        *,
+        needs_respawn: bool = False,
+        respawn_on_crash: bool = True,
+    ) -> None:
+        """Return a borrowed worker to the idle pool or respawn it after a crash/timeout."""
+        if needs_respawn:
+            self._stop_handle(worker)
+            self._registry.unregister_session(worker.worker_id)
+            replacement: Optional[_WorkerHandle] = None
+            if respawn_on_crash:
+                try:
+                    replacement = self._spawn_one()
+                except Exception:
+                    replacement = None
+            with self._cond:
+                if worker in self._workers:
+                    self._workers.remove(worker)
+                if replacement is not None:
+                    self._workers.append(replacement)
+                self._cond.notify_all()
+        else:
+            with self._cond:
+                worker.busy = False
+                self._cond.notify_all()
+
+    def execute_task(
+        self,
+        cmd_type: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: float = 120.0,
+        cancel_event: Optional[threading.Event] = None,
+        respawn_on_crash: bool = True,
+    ) -> Dict[str, Any]:
+        """Execute a single command on an idle warm worker, respawning if crashed."""
+        worker = self._borrow_worker(timeout=timeout, cancel_event=cancel_event)
+        needs_respawn = False
+        try:
+            response, needs_respawn = self._execute_on_borrowed_worker(
+                worker,
+                cmd_type,
+                params,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
             return response
         except Exception:
             needs_respawn = True
-            worker.failed_tasks += 1
             raise
         finally:
-            if needs_respawn:
-                self._stop_handle(worker)
-                self._registry.unregister_session(worker.worker_id)
-                replacement: Optional[_WorkerHandle] = None
-                if respawn_on_crash:
-                    try:
-                        replacement = self._spawn_one()
-                    except Exception:
-                        replacement = None
-                with self._cond:
-                    if worker in self._workers:
-                        self._workers.remove(worker)
-                    if replacement is not None:
-                        self._workers.append(replacement)
-                    self._cond.notify_all()
-            else:
-                with self._cond:
-                    worker.busy = False
-                    self._cond.notify_all()
+            self._release_borrowed_worker(
+                worker,
+                needs_respawn=needs_respawn,
+                respawn_on_crash=respawn_on_crash,
+            )
 
     def sweep_variants(
         self,
@@ -698,19 +735,9 @@ class HythonWorkerPool:
     ) -> Dict[str, Any]:
         """Evaluate multiple parameter/seed variants in parallel across warm workers.
 
-        ``base_setup`` may contain:
-          - ``hip_file``: optional HIP path to load in worker before applying variant.
-          - ``scope_path``: optional scope path to patch.
-          - ``target_node``: SOP/object node path to edit & validate.
-          - ``expectations``: optional ``validate_node`` expectations dict.
-          - ``operations_template``: optional patch operations applied before variant parms.
-          - ``capture_command``: optional command (e.g. ``render_single_view``) for previews.
-          - ``capture_params``: optional dict passed to ``capture_command``.
-          - ``include_geometry_summary``: bool (default True).
-
-        Each item in ``variants`` is a dict with optional ``label``, ``parameters``
-        (dict applied to ``target_node``), ``operations`` (patch ops), ``target_node``,
-        ``expectations``, and ``capture_params``.
+        Each variant pins one warm worker handle for its entire load -> patch ->
+        set_parameters -> validate -> capture lifecycle so concurrent variants
+        never mix state across workers.
         """
         if not isinstance(variants, list) or not variants:
             raise ValueError("variants must be a non-empty list")
@@ -745,91 +772,124 @@ class HythonWorkerPool:
                 "error": None,
             }
 
-            if hip_file:
-                load_resp = self.execute_task(
-                    "manage_scene",
-                    {"action": "load", "filepath": hip_file, "ignore_unsaved": True},
-                    timeout=timeout,
-                )
-                if load_resp.get("status") == "error":
-                    result_entry["verdict"] = "error"
-                    result_entry["error"] = load_resp.get("error")
-                    result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
-                    return result_entry
-
-            ops = variant.get("operations") or base_setup.get("operations_template")
-            scope_path = variant.get("scope_path") or base_setup.get("scope_path")
-            if ops and scope_path:
-                rev_resp = self.execute_task("get_graph_revision", {"path": scope_path}, timeout=timeout)
-                rev = (rev_resp.get("result") or {}).get("revision") if rev_resp.get("status") == "success" else None
-                patch_resp = self.execute_task(
-                    "apply_graph_patch",
-                    {
-                        "scope_path": scope_path,
-                        "operations": ops,
-                        "expected_revision": rev,
-                        "idempotency_key": f"sweep-{uuid.uuid4().hex[:12]}-{index}",
-                    },
-                    timeout=timeout,
-                )
-                if patch_resp.get("status") == "error":
-                    result_entry["verdict"] = "fail"
-                    result_entry["error"] = patch_resp.get("error")
-                    result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
-                    return result_entry
-
-            parm_edits = variant.get("parameters")
-            if parm_edits and target_node:
-                edit_resp = self.execute_task(
-                    "set_parameters",
-                    {"path": target_node, "parameters": parm_edits},
-                    timeout=timeout,
-                )
-                if edit_resp.get("status") == "error":
-                    result_entry["verdict"] = "fail"
-                    result_entry["error"] = edit_resp.get("error")
-                    result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
-                    return result_entry
-                result_entry["worker_id"] = edit_resp.get("worker_id")
-
-            if target_node:
-                val_resp = self.execute_task(
-                    "validate_node",
-                    {
-                        "path": target_node,
-                        "expectations": expectations or {"no_errors": True, "require_geometry": True},
-                        "force_cook": True,
-                    },
-                    timeout=timeout,
-                )
-                if val_resp.get("status") == "error":
-                    result_entry["verdict"] = "fail"
-                    result_entry["error"] = val_resp.get("error")
-                else:
-                    val_data = val_resp.get("result") or {}
-                    result_entry["validation"] = val_data
-                    result_entry["verdict"] = val_data.get("verdict") or (
-                        "pass" if val_data.get("passed") is True else (
-                            "fail" if val_data.get("passed") is False else "inconclusive"
-                        )
+            worker = self._borrow_worker(timeout=timeout, cancel_event=None)
+            needs_respawn = False
+            result_entry["worker_id"] = worker.worker_id
+            try:
+                if hip_file:
+                    load_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        "manage_scene",
+                        {"action": "load", "filepath": hip_file, "ignore_unsaved": True},
+                        timeout=timeout,
                     )
-                    result_entry["worker_id"] = val_resp.get("worker_id")
-                    if include_geo and val_data.get("geometry"):
-                        geo = val_data["geometry"]
-                        result_entry["geometry_summary"] = {
-                            "topology": geo.get("topology"),
-                            "bounds": geo.get("bounds"),
-                        }
+                    if load_resp.get("status") == "error":
+                        result_entry["verdict"] = "error"
+                        result_entry["error"] = load_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        return result_entry
 
-            capture_cmd = variant.get("capture_command") or base_setup.get("capture_command")
-            if capture_cmd:
-                cap_params = dict(base_setup.get("capture_params") or {})
-                cap_params.update(variant.get("capture_params") or {})
-                cap_resp = self.execute_task(capture_cmd, cap_params, timeout=timeout)
-                if cap_resp.get("status") == "success":
-                    result_entry["preview"] = cap_resp.get("result")
-                else:
-                    result_entry["preview_error"] = cap_resp.get("error")
+                ops = variant.get("operations") or base_setup.get("operations_template")
+                scope_path = variant.get("scope_path") or base_setup.get("scope_path")
+                if ops and scope_path:
+                    rev_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        "get_graph_revision",
+                        {"path": scope_path},
+                        timeout=timeout,
+                    )
+                    if needs_respawn:
+                        result_entry["verdict"] = "error"
+                        result_entry["error"] = rev_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        return result_entry
+                    rev = (rev_resp.get("result") or {}).get("revision") if rev_resp.get("status") == "success" else None
+                    patch_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        "apply_graph_patch",
+                        {
+                            "scope_path": scope_path,
+                            "operations": ops,
+                            "expected_revision": rev,
+                            "idempotency_key": f"sweep-{uuid.uuid4().hex[:12]}-{index}",
+                        },
+                        timeout=timeout,
+                    )
+                    if patch_resp.get("status") == "error":
+                        result_entry["verdict"] = "error" if needs_respawn else "fail"
+                        result_entry["error"] = patch_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        return result_entry
+
+                parm_edits = variant.get("parameters")
+                if parm_edits and target_node:
+                    edit_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        "set_parameters",
+                        {"path": target_node, "parameters": parm_edits},
+                        timeout=timeout,
+                    )
+                    if edit_resp.get("status") == "error":
+                        result_entry["verdict"] = "error" if needs_respawn else "fail"
+                        result_entry["error"] = edit_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        return result_entry
+
+                if target_node:
+                    val_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        "validate_node",
+                        {
+                            "path": target_node,
+                            "expectations": expectations or {"no_errors": True, "require_geometry": True},
+                            "force_cook": True,
+                        },
+                        timeout=timeout,
+                    )
+                    if val_resp.get("status") == "error":
+                        result_entry["verdict"] = "error" if needs_respawn else "fail"
+                        result_entry["error"] = val_resp.get("error")
+                        if needs_respawn:
+                            result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                            return result_entry
+                    else:
+                        val_data = val_resp.get("result") or {}
+                        result_entry["validation"] = val_data
+                        result_entry["verdict"] = val_data.get("verdict") or (
+                            "pass" if val_data.get("passed") is True else (
+                                "fail" if val_data.get("passed") is False else "inconclusive"
+                            )
+                        )
+                        if include_geo and val_data.get("geometry"):
+                            geo = val_data["geometry"]
+                            result_entry["geometry_summary"] = {
+                                "topology": geo.get("topology"),
+                                "bounds": geo.get("bounds"),
+                            }
+
+                capture_cmd = variant.get("capture_command") or base_setup.get("capture_command")
+                if capture_cmd and not needs_respawn:
+                    cap_params = dict(base_setup.get("capture_params") or {})
+                    cap_params.update(variant.get("capture_params") or {})
+                    cap_resp, needs_respawn = self._execute_on_borrowed_worker(
+                        worker,
+                        capture_cmd,
+                        cap_params,
+                        timeout=timeout,
+                    )
+                    if cap_resp.get("status") == "success":
+                        result_entry["preview"] = cap_resp.get("result")
+                    else:
+                        result_entry["preview_error"] = cap_resp.get("error")
+            except Exception:
+                needs_respawn = True
+                raise
+            finally:
+                self._release_borrowed_worker(
+                    worker,
+                    needs_respawn=needs_respawn,
+                    respawn_on_crash=True,
+                )
 
             result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
             return result_entry

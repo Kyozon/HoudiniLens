@@ -116,7 +116,10 @@ class McpV2ProtocolTests(unittest.TestCase):
 
         prompts = asyncio.run(bridge.mcp.list_prompts())
         prompt_names = {p.name for p in prompts}
-        self.assertEqual(prompt_names, {"procedural_build", "vex_opencl_kernel", "solaris_lookdev", "hda_release"})
+        self.assertEqual(prompt_names, {
+            "procedural_build", "vex_opencl_kernel", "solaris_lookdev", "hda_release",
+            "reality_metrology_audit", "simulation_guardrail", "copernicus_pbr_lookdev",
+        })
 
         skill_md = bridge.resource_skill("houdini-procedural-architect")
         self.assertIn("Houdini Procedural Architect", skill_md)
@@ -137,7 +140,7 @@ class McpV2ProtocolTests(unittest.TestCase):
             bridge._reset_connections()
             caps = bridge.get_session_capabilities(None)
             self.assertEqual(caps["status"], "success")
-            self.assertEqual(caps["result"]["extension_version"], [2, 0, 0])
+            self.assertEqual(caps["result"]["extension_version"], [3, 0, 0])
             self.assertIn("author_node_code", caps["result"]["operations"])
             self.assertIn("configure_hda_interface", caps["result"]["operations"])
             self.assertIn("set_material_parameters", caps["result"]["operations"])
@@ -356,6 +359,7 @@ class McpV2ProtocolTests(unittest.TestCase):
     def test_manage_scene_incremental_save_load_and_output_dir(self):
         mod = load_server_module()
         srv = mod.HoudiniMCPServer()
+        srv._session_registry = bridge._session_registry
         state = {"path": os.path.join(self.tmp.name, "shot.hip"), "dirty": False}
 
         def _save(file_name):

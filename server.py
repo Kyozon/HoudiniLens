@@ -42,6 +42,11 @@ try:
     from .houdinilens_code import CodeAuthoringMixin
     from .houdinilens_index import SceneIndexMixin
     from .houdinilens_profiler import ProfilerMixin
+    from .houdinilens_coedit import CoEditMixin
+    from .houdinilens_metrology import MetrologicalInspectionMixin
+    from .houdinilens_modern import ModernHoudiniMixin
+    from .houdinilens_temporal import TemporalSimulationMixin
+    from .houdinilens_recipes import RecipeCatalogMixin
     from .houdinilens_hardware import detect_hardware_profile
     from .houdinilens_sessions import SessionRegistry
     from .houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
@@ -59,6 +64,11 @@ except ImportError:
     from houdinilens_code import CodeAuthoringMixin
     from houdinilens_index import SceneIndexMixin
     from houdinilens_profiler import ProfilerMixin
+    from houdinilens_coedit import CoEditMixin
+    from houdinilens_metrology import MetrologicalInspectionMixin
+    from houdinilens_modern import ModernHoudiniMixin
+    from houdinilens_temporal import TemporalSimulationMixin
+    from houdinilens_recipes import RecipeCatalogMixin
     from houdinilens_hardware import detect_hardware_profile
     from houdinilens_sessions import SessionRegistry
     from houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
@@ -80,9 +90,9 @@ except ImportError:
 print("HoudiniMCPRender module loaded successfully.")
 
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (2, 0, 0)
-EXTENSION_DESCRIPTION = "Inspect, edit, validate, profile, and visually review live SideFX Houdini sessions via MCP"
-PROTOCOL_VERSION = 3
+EXTENSION_VERSION = (3, 0, 0)
+EXTENSION_DESCRIPTION = "Co-edit, validate, profile, calibrate, and visually review live SideFX Houdini sessions via MCP v3.0"
+PROTOCOL_VERSION = 4
 
 
 class HoudiniMCPServer(
@@ -91,6 +101,11 @@ class HoudiniMCPServer(
     CodeAuthoringMixin,
     SceneIndexMixin,
     ProfilerMixin,
+    CoEditMixin,
+    MetrologicalInspectionMixin,
+    ModernHoudiniMixin,
+    TemporalSimulationMixin,
+    RecipeCatalogMixin,
 ):
     MAX_RETAINED_JOBS = 50
     MAX_CLIENTS = 16
@@ -108,6 +123,12 @@ class HoudiniMCPServer(
         "apply_graph_patch", "create_hda_from_subnet", "export_hda_definition",
         "author_node_code", "configure_hda_interface", "update_hda_definition",
         "navigate_ui", "manage_scene",
+        # v3.0 mutating commands
+        "merge_subgraph_delta", "protect_scene_prims", "validate_revision",
+        "author_usd_overlay_layer", "patch_apex_graph", "execute_top_network",
+        "import_walk_trajectory_camera", "render_temporal_strip",
+        "render_inspection_passes", "save_subgraph_recipe",
+        "apply_subgraph_recipe", "solve_reference_camera",
     })
 
     def __init__(self, host='localhost', port=None, session_kind=None, session_id=None):
@@ -629,6 +650,50 @@ class HoudiniMCPServer(
             "get_cook_diagnostics": self.get_cook_diagnostics,
             "get_geometry_summary": self.get_geometry_summary,
             "validate_node": self.validate_node,
+            # v3.0 Pillar 2: co-editing, live events, fork/diff/merge
+            "subscribe_live_events": self.subscribe_live_events,
+            "poll_live_events": self.poll_live_events,
+            "get_recent_live_events": self.get_recent_live_events,
+            "export_subgraph_delta": self.export_subgraph_delta,
+            "fork_and_benchmark_subgraph": self.fork_and_benchmark_subgraph,
+            "merge_subgraph_delta": self.merge_subgraph_delta,
+            # v3.0 Pillar 3: reality-to-USD metrology & protection locks
+            "extract_composed_stage": self.extract_composed_stage,
+            "index_scene_cameras": self.index_scene_cameras,
+            "match_reference_cameras": self.match_reference_cameras,
+            "generate_camera_candidates": self.generate_camera_candidates,
+            "solve_reference_camera": self.solve_reference_camera,
+            "render_inspection_passes": self.render_inspection_passes,
+            "pick_viewport_pixel": self.pick_viewport_pixel,
+            "reconstruct_reference_cloud": self.reconstruct_reference_cloud,
+            "register_point_cloud": self.register_point_cloud,
+            "compare_scene_geometry": self.compare_scene_geometry,
+            "protect_scene_prims": self.protect_scene_prims,
+            "verify_scene_invariants": self.verify_scene_invariants,
+            "inspect_pedestrian_routes": self.inspect_pedestrian_routes,
+            "extract_scene_section": self.extract_scene_section,
+            "compare_scene_appearance": self.compare_scene_appearance,
+            "classify_discrepancies": self.classify_discrepancies,
+            "generate_inspection_report": self.generate_inspection_report,
+            "validate_revision": self.validate_revision,
+            # v3.0 Pillar 4: Solaris composition, Copernicus, APEX, TOPs
+            "inspect_usd_composition": self.inspect_usd_composition,
+            "author_usd_overlay_layer": self.author_usd_overlay_layer,
+            "inspect_copernicus_network": self.inspect_copernicus_network,
+            "validate_copernicus_layer": self.validate_copernicus_layer,
+            "inspect_apex_graph": self.inspect_apex_graph,
+            "patch_apex_graph": self.patch_apex_graph,
+            "evaluate_apex_rig_poses": self.evaluate_apex_rig_poses,
+            "inspect_top_network": self.inspect_top_network,
+            "execute_top_network": self.execute_top_network,
+            # v3.0 Pillar 5 & 6: temporal guardrails & recipe catalog
+            "import_walk_trajectory_camera": self.import_walk_trajectory_camera,
+            "validate_simulation": self.validate_simulation,
+            "render_temporal_strip": self.render_temporal_strip,
+            "index_hda_catalog": self.index_hda_catalog,
+            "search_recipes_and_hdas": self.search_recipes_and_hdas,
+            "save_subgraph_recipe": self.save_subgraph_recipe,
+            "apply_subgraph_recipe": self.apply_subgraph_recipe,
         }
         _hou_session = getattr(hou, "session", None)
         if _hou_session is not None and getattr(_hou_session, "houdinimcp_use_assetlib", False):
@@ -726,6 +791,11 @@ class HoudiniMCPServer(
             "get_geometry_summary": self.get_geometry_summary,
             "validate_node": self.validate_node,
             "profile_network": self.profile_network,
+            "render_inspection_passes": self.render_inspection_passes,
+            "execute_top_network": self.execute_top_network,
+            "validate_simulation": self.validate_simulation,
+            "fork_and_benchmark_subgraph": self.fork_and_benchmark_subgraph,
+            "render_temporal_strip": self.render_temporal_strip,
         }
 
     def _async_subprocess_operations(self):

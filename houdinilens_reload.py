@@ -38,6 +38,14 @@ def transfer_reload_state(old_server, replacement):
         replacement._session_id = old_server._session_id
     if hasattr(old_server, "_session_kind"):
         replacement._session_kind = old_server._session_kind
+    if hasattr(old_server, "_protected_manifests"):
+        replacement._protected_manifests = dict(old_server._protected_manifests)
+    if hasattr(old_server, "_live_events"):
+        from collections import deque
+        maxlen = getattr(old_server._live_events, "maxlen", 500)
+        replacement._live_events = deque(old_server._live_events, maxlen=maxlen)
+    if hasattr(old_server, "_live_event_cursor"):
+        replacement._live_event_cursor = int(old_server._live_event_cursor)
 
     old_jobs = getattr(old_server, "jobs", None)
     if old_jobs is not None:

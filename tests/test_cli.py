@@ -14,7 +14,7 @@ from houdinilens_cli import (
 class CliTests(unittest.TestCase):
     def test_doctor_report_fields(self):
         report = build_doctor_report(port=19877)
-        self.assertEqual(report["houdinilens_version"], "2.0.0")
+        self.assertEqual(report["houdinilens_version"], "3.0.0")
         self.assertTrue(report["mcp_package_installed"])
         self.assertIn("hardware", report)
         self.assertIn("command_port_listening", report)

@@ -1,7 +1,7 @@
 [project]
 name = "houdinilens"
-version = "2.0.0"
-description = "Dual-engine MCP interface for inspecting, editing, profiling, validating, and visually reviewing live SideFX Houdini sessions"
+version = "3.0.0"
+description = "Dual-engine + Streamable HTTP MCP interface for co-editing, reality-to-USD metrology, Copernicus/APEX/TOPs, temporal guardrails, and recipe workflows in SideFX Houdini"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,3 +13,4 @@ dependencies = [
 
 [project.scripts]
 houdinilens = "houdinilens_cli:main"
+houdinilens-cv-worker = "houdinilens_cv_worker:main"
