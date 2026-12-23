@@ -1,27 +1,48 @@
+import base64
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
+import houdini_mcp_server as bridge
 from houdinilens_sessions import SessionRegistry
+from houdinilens_vision import write_png_rgba
 from houdinilens_workers import (
     BackgroundSubprocessRunner,
-    HeadlessServerRunner,
-    HythonWorkerPool,
-    _WorkerHandle,
+    SocketLoopServerRunner,
     send_framed_rpc,
 )
 from tests.test_server_core import load_server_module
 
 
-class MockWorkerServer:
-    """Minimal headless HoudiniLens-like command server for testing HeadlessServerRunner & pool."""
+def _free_port_pair():
+    for _ in range(64):
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s1.bind(("127.0.0.1", 0))
+            port = s1.getsockname()[1]
+            s2.bind(("127.0.0.1", port + 1))
+            return port
+        except OSError:
+            continue
+        finally:
+            s1.close()
+            s2.close()
+    raise RuntimeError("Could not reserve a free loopback port pair")
+
+
+class MockLiveGuiServer:
+    """Minimal loopback HoudiniLens-like server supporting live-GUI sweep and contact-sheet tests."""
 
     MAX_CLIENTS = 16
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, initial_parms=None, preview_b64=None):
         self.host = host
         self.port = port
         self.running = False
@@ -29,7 +50,8 @@ class MockWorkerServer:
         self.status_socket = None
         self.clients = {}
         self.job_queue = []
-        self.state = {"parms": {}}
+        self.state = {"parms": dict(initial_parms or {"seed": 42})}
+        self.preview_b64 = preview_b64 or {}
         self.calls = []
         self._lock = threading.Lock()
         from houdinilens_transport import JsonStreamDecoder, encode_frame
@@ -70,9 +92,26 @@ class MockWorkerServer:
             self.calls.append((ctype, params))
         if ctype == "ping":
             return {"status": "success", "result": {"port": self.port, "pong": True}, "request_id": cmd.get("request_id")}
+        if ctype == "inspect_nodes":
+            nodes = []
+            for p in params.get("paths") or []:
+                nodes.append({
+                    "path": p,
+                    "found": True,
+                    "parameters": {
+                        k: {"value": v, "is_default": False, "expression": None, "locked": False}
+                        for k, v in self.state["parms"].items()
+                    },
+                })
+            return {"status": "success", "result": {"count": len(nodes), "missing_count": 0, "nodes": nodes}, "request_id": cmd.get("request_id")}
         if ctype == "set_parameters":
-            self.state["parms"].update(params.get("parameters") or {})
-            return {"status": "success", "result": {"path": params.get("path")}, "request_id": cmd.get("request_id")}
+            edits = params.get("parameters") or {}
+            changed = []
+            for k, v in edits.items():
+                old = self.state["parms"].get(k)
+                self.state["parms"][k] = v
+                changed.append({"name": k, "old": old, "requested": v, "actual": v})
+            return {"status": "success", "result": {"path": params.get("path"), "changed": changed}, "request_id": cmd.get("request_id")}
         if ctype == "validate_node":
             seed = int(self.state["parms"].get("seed", 0))
             verdict = "fail" if seed < 0 else "pass"
@@ -85,8 +124,14 @@ class MockWorkerServer:
                 },
                 "request_id": cmd.get("request_id"),
             }
-        if ctype == "crash_me":
-            return {"status": "error", "error": {"code": "worker_disconnected", "message": "boom"}}
+        if ctype == "capture_viewport_screenshot":
+            key = params.get("variant_tag") or str(self.state["parms"].get("seed", ""))
+            b64 = self.preview_b64.get(key) or next(iter(self.preview_b64.values()), "")
+            return {
+                "status": "success",
+                "result": {"image_base64": b64, "format": "png"},
+                "request_id": cmd.get("request_id"),
+            }
         return {"status": "success", "result": {"echo": ctype}, "request_id": cmd.get("request_id")}
 
     def stop(self):
@@ -109,27 +154,31 @@ class WorkersAndSweepTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.registry = SessionRegistry(runtime_dir=self.tmp.name)
+        self.prev_reg = bridge._session_registry
+        self.prev_sel = bridge._selected_session
+        self.prev_env_port = os.environ.get("HOUDINILENS_PORT")
+        self.prev_strict_port = os.environ.get("HOUDINILENS_STRICT_PORT")
+        os.environ.pop("HOUDINILENS_STRICT_PORT", None)
+        bridge._session_registry = self.registry
+        bridge._selected_session = None
+        bridge._reset_connections()
         self.runners = []
 
     def tearDown(self):
         for runner in self.runners:
             runner.stop()
+        bridge._reset_connections()
+        bridge._session_registry = self.prev_reg
+        bridge._selected_session = self.prev_sel
+        if self.prev_env_port is None:
+            os.environ.pop("HOUDINILENS_PORT", None)
+        else:
+            os.environ["HOUDINILENS_PORT"] = self.prev_env_port
+        if self.prev_strict_port is None:
+            os.environ.pop("HOUDINILENS_STRICT_PORT", None)
+        else:
+            os.environ["HOUDINILENS_STRICT_PORT"] = self.prev_strict_port
         self.tmp.cleanup()
-
-    def _spawn_mock(self, worker_id, port, threads):
-        srv = MockWorkerServer("127.0.0.1", port)
-        runner = HeadlessServerRunner(srv, poll_interval=0.01)
-        runner.start_in_thread()
-        self.runners.append(runner)
-        return _WorkerHandle(
-            worker_id=worker_id,
-            host="127.0.0.1",
-            port=port,
-            status_port=port + 1,
-            pid=os.getpid(),
-            threads=threads,
-            stopper=runner.stop,
-        )
 
     def test_background_subprocess_cancel_terminates_process(self):
         runner = BackgroundSubprocessRunner(max_workers=2)
@@ -154,73 +203,150 @@ class WorkersAndSweepTests(unittest.TestCase):
         self.assertTrue(result_holder["res"][3])
         runner.shutdown(wait=True)
 
-    def test_worker_pool_scale_execute_and_parallel_sweep(self):
-        pool = HythonWorkerPool(
-            hardware_profile={
-                "cpu": {"logical_cores": 8, "physical_cores": 4},
-                "memory": {"total_ram_mb": 32768, "available_ram_mb": 24000},
-                "gpus": [],
-            },
-            registry=self.registry,
-            worker_spawner=self._spawn_mock,
-        )
-        try:
-            st = pool.scale(2)
-            self.assertEqual(st["worker_count"], 2)
-            self.assertEqual(st["idle_count"], 2)
-
-            resp = pool.execute_task("ping", {})
-            self.assertEqual(resp["status"], "success")
-            self.assertTrue(resp["result"]["pong"])
-
-            sweep = pool.sweep_variants(
-                {"target_node": "/obj/asset/OUT"},
-                [
-                    {"label": "seed_1", "parameters": {"seed": 1}},
-                    {"label": "seed_5", "parameters": {"seed": 5}},
-                    {"label": "bad_seed", "parameters": {"seed": -1}},
-                ],
-                max_concurrency=2,
-            )
-            self.assertEqual(sweep["variant_count"], 3)
-            self.assertEqual(sweep["summary"]["pass"], 2)
-            self.assertEqual(sweep["summary"]["fail"], 1)
-            self.assertEqual(sweep["variants"][1]["geometry_summary"]["topology"]["points"], 15)
-
-            # Respawn on crash-like transport error.
-            before_ids = {w["worker_id"] for w in pool.status()["workers"]}
-            err_resp = pool.execute_task("crash_me", {})
-            self.assertEqual(err_resp["status"], "error")
-            after_ids = {w["worker_id"] for w in pool.status()["workers"]}
-            self.assertEqual(len(after_ids), 2)
-            self.assertNotEqual(before_ids, after_ids)
-
-            pool.scale(0)
-            self.assertEqual(pool.status()["worker_count"], 0)
-        finally:
-            pool.shutdown()
-
     def test_send_framed_rpc_to_real_server_instance(self):
         mod = load_server_module()
-        srv = mod.HoudiniMCPServer(host="127.0.0.1", port=0)
-        import socket
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        srv.port = probe.getsockname()[1]
-        probe.close()
+        srv = mod.HoudiniMCPServer(host="127.0.0.1", port=_free_port_pair())
         srv._session_registry = self.registry
-        runner = HeadlessServerRunner(srv, poll_interval=0.01)
+        runner = SocketLoopServerRunner(srv, poll_interval=0.01)
         runner.start_in_thread()
         self.runners.append(runner)
         resp = send_framed_rpc("127.0.0.1", srv.port, "get_session_capabilities", {})
         self.assertEqual(resp["status"], "success")
-        self.assertEqual(resp["result"]["extension_version"], [3, 1, 0])
-        self.assertEqual(resp["result"]["protocol_version"], 5)
+        self.assertEqual(resp["result"]["extension_version"], [3, 2, 0])
+        self.assertEqual(resp["result"]["protocol_version"], 6)
+        self.assertEqual(resp["result"]["execution_mode"], "live_gui_only")
+        self.assertFalse(resp["result"]["headless_supported"])
+
+    def test_cli_headless_daemon_invocation_refused(self):
+        script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "houdinilens_workers.py")
+        proc = subprocess.run(
+            [sys.executable, script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("interactive", proc.stderr.lower())
+        self.assertIn("gui", proc.stderr.lower())
+
+    def test_headless_hou_start_is_refused(self):
+        mod = load_server_module()
+        orig_ui_ok = getattr(mod.hou, "isUIAvailable", None)
+        orig_allow = os.environ.pop("HOUDINILENS_ALLOW_NON_UI_TEST", None)
+        mod.hou.isUIAvailable = lambda: False
+        srv = mod.HoudiniMCPServer(host="127.0.0.1", port=_free_port_pair())
+        srv._session_registry = self.registry
+        try:
+            with self.assertRaises(RuntimeError):
+                srv.start()
+        finally:
+            if orig_allow is not None:
+                os.environ["HOUDINILENS_ALLOW_NON_UI_TEST"] = orig_allow
+            if orig_ui_ok is None:
+                delattr(mod.hou, "isUIAvailable")
+            else:
+                mod.hou.isUIAvailable = orig_ui_ok
+            srv.stop()
+
+    def test_auto_port_stepping_when_default_port_occupied(self):
+        mod = load_server_module()
+        base_port = _free_port_pair()
+        occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        occupier.bind(("127.0.0.1", base_port))
+        occupier.listen(1)
+        srv = mod.HoudiniMCPServer(
+            host="127.0.0.1",
+            port=base_port,
+            session_id="stepped-gui",
+        )
+        srv._session_registry = self.registry
+        try:
+            srv.start()
+            self.assertTrue(srv.running)
+            self.assertEqual(srv.port, base_port + 2)
+            self.assertEqual(os.environ.get("HOUDINILENS_PORT"), str(base_port + 2))
+            sessions = self.registry.list_sessions()
+            matched = [s for s in sessions if s["session_id"] == "stepped-gui"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["port"], base_port + 2)
+            srv.stop()
+            self.assertEqual(self.registry.list_sessions(), [])
+        finally:
+            srv.stop()
+            occupier.close()
+
+    def test_live_gui_in_process_sweep_restores_parms_and_blocks_hip_reload(self):
+        port = _free_port_pair()
+        mock = MockLiveGuiServer("127.0.0.1", port, initial_parms={"seed": 42})
+        runner = SocketLoopServerRunner(mock, poll_interval=0.01)
+        runner.start_in_thread()
+        self.runners.append(runner)
+        self.registry.register_session(
+            session_id="live-gui-sweep",
+            host="127.0.0.1",
+            port=port,
+            status_port=port + 1,
+            kind="gui",
+            pid=os.getpid(),
+            hip_file="/shots/live_scene.hip",
+        )
+
+        blocked = bridge.sweep_variants(
+            None,
+            {"hip_file": "/tmp/a.hip", "target_node": "/obj/g/OUT"},
+            [{"parameters": {"seed": 1}}],
+        )
+        self.assertEqual(blocked["status"], "error")
+        self.assertEqual(blocked["error"]["code"], "hip_reload_disallowed_in_live_gui")
+
+        res = bridge.sweep_variants(
+            None,
+            {"target_node": "/obj/g/OUT"},
+            [
+                {"label": "seed_1", "parameters": {"seed": 1}},
+                {"label": "seed_5", "parameters": {"seed": 5}},
+                {"label": "bad_seed", "parameters": {"seed": -1}},
+            ],
+            max_concurrency=4,
+        )
+        self.assertEqual(res["status"], "success")
+        data = res["result"]
+        self.assertEqual(data["execution_mode"], "live_gui_in_process")
+        self.assertEqual(data["concurrency_used"], 1)
+        self.assertEqual(data["variant_count"], 3)
+        self.assertGreaterEqual(data["restored_parameters"], 1)
+        self.assertEqual(data["summary"]["pass"], 2)
+        self.assertEqual(data["summary"]["fail"], 1)
+        self.assertEqual(data["variants"][1]["geometry_summary"]["topology"]["points"], 15)
+        self.assertEqual(mock.state["parms"]["seed"], 42)
+
+    def test_manage_scene_load_already_open_hip_latches_without_clobbering(self):
+        mod = load_server_module()
+        srv = mod.HoudiniMCPServer()
+        srv._session_registry = self.registry
+        load_calls = []
+        orig_hip = getattr(mod.hou, "hipFile", None)
+        open_path = os.path.join(self.tmp.name, "open_shot.hip")
+        mod.hou.hipFile = types.SimpleNamespace(
+            name=lambda: open_path,
+            hasUnsavedChanges=lambda: True,
+            save=lambda **kw: None,
+            load=lambda **kw: load_calls.append(kw),
+        )
+        try:
+            res = srv.manage_scene("load", filepath=open_path)
+            self.assertFalse(res["loaded"])
+            self.assertTrue(res["already_open_in_gui"])
+            self.assertTrue(res["has_unsaved_changes"])
+            self.assertEqual(load_calls, [])
+        finally:
+            if orig_hip is None:
+                delattr(mod.hou, "hipFile")
+            else:
+                mod.hou.hipFile = orig_hip
 
     def test_bridge_sweep_variants_contact_sheet_returns_native_mcp_image(self):
-        import base64
-        import houdini_mcp_server as bridge
-        from houdinilens_vision import write_png_rgba
         from mcp.server.fastmcp.utilities.types import Image
         from mcp.types import TextContent
 
@@ -233,36 +359,43 @@ class WorkersAndSweepTests(unittest.TestCase):
         with open(png_b, "rb") as handle:
             b64_b = base64.b64encode(handle.read()).decode("ascii")
 
-        class _FakeSweepPool:
-            def sweep_variants(self, base_setup, variants, max_concurrency=None, timeout=180.0):
-                return {
-                    "variant_count": 2,
-                    "concurrency_used": 2,
-                    "summary": {"pass": 1, "fail": 1, "inconclusive": 0, "error": 0},
-                    "variants": [
-                        {"label": "ok", "verdict": "pass", "preview": {"image_base64": b64_a}},
-                        {"label": "bad", "verdict": "fail", "preview": {"image_base64": b64_b}},
-                    ],
-                }
+        port = _free_port_pair()
+        mock = MockLiveGuiServer(
+            "127.0.0.1",
+            port,
+            initial_parms={"seed": 7},
+            preview_b64={"ok": b64_a, "bad": b64_b},
+        )
+        runner = SocketLoopServerRunner(mock, poll_interval=0.01)
+        runner.start_in_thread()
+        self.runners.append(runner)
+        self.registry.register_session(
+            session_id="live-gui-sheet",
+            host="127.0.0.1",
+            port=port,
+            status_port=port + 1,
+            kind="gui",
+            pid=os.getpid(),
+            hip_file="/shots/sheet.hip",
+        )
 
-        prev_pool = bridge._worker_pool
-        bridge._worker_pool = _FakeSweepPool()
-        try:
-            res = bridge.sweep_variants(
-                None,
-                {"target_node": "/obj/a/OUT"},
-                [{"label": "ok"}, {"label": "bad"}],
-                build_contact_sheet=True,
-                columns=2,
-                tile_width=32,
-                tile_height=32,
-            )
-            self.assertIsInstance(res, list)
-            self.assertIsInstance(res[0], TextContent)
-            self.assertIsInstance(res[1], Image)
-            self.assertTrue(res[1].data.startswith(b"\x89PNG\r\n\x1a\n"))
-        finally:
-            bridge._worker_pool = prev_pool
+        res = bridge.sweep_variants(
+            None,
+            {"target_node": "/obj/a/OUT", "capture_command": "capture_viewport_screenshot"},
+            [
+                {"label": "ok", "parameters": {"seed": 1}, "capture_params": {"variant_tag": "ok"}},
+                {"label": "bad", "parameters": {"seed": -1}, "capture_params": {"variant_tag": "bad"}},
+            ],
+            build_contact_sheet=True,
+            columns=2,
+            tile_width=32,
+            tile_height=32,
+        )
+        self.assertIsInstance(res, list)
+        self.assertIsInstance(res[0], TextContent)
+        self.assertIsInstance(res[1], Image)
+        self.assertTrue(res[1].data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(mock.state["parms"]["seed"], 7)
 
 
 if __name__ == "__main__":

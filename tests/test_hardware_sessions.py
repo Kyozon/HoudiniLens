@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -15,7 +16,7 @@ class HardwareTests(unittest.TestCase):
         self.assertIn("gpus", profile)
         self.assertIn("houdini_binaries", profile)
         self.assertIn("budget_gui_active", profile)
-        self.assertIn("budget_headless_only", profile)
+        self.assertNotIn("budget_headless_only", profile)
 
     def test_budget_reserves_headroom_for_gui_and_selects_karma_xpu_nvidia(self):
         profile = {
@@ -25,11 +26,10 @@ class HardwareTests(unittest.TestCase):
             "opencl": {"available": False},
         }
         gui_budget = compute_worker_budget(profile, gui_active=True)
-        hl_budget = compute_worker_budget(profile, gui_active=False)
         self.assertEqual(gui_budget["recommended_karma_engine"], "xpu")
         self.assertTrue(gui_budget["supports_opencl"])
-        self.assertGreaterEqual(hl_budget["schedulable_cores"], gui_budget["schedulable_cores"])
-        self.assertGreaterEqual(gui_budget["recommended_hython_workers"], 1)
+        self.assertNotIn("recommended_hython_workers", gui_budget)
+        self.assertGreaterEqual(gui_budget["recommended_bg_render_threads"], 1)
         self.assertGreaterEqual(gui_budget["recommended_threads_per_worker"], 1)
 
     def test_budget_apple_silicon_and_cpu_fallback(self):
@@ -49,7 +49,8 @@ class HardwareTests(unittest.TestCase):
         }
         budget = compute_worker_budget(cpu_only)
         self.assertEqual(budget["recommended_karma_engine"], "cpu")
-        self.assertGreaterEqual(budget["recommended_hython_workers"], 1)
+        self.assertNotIn("recommended_hython_workers", budget)
+        self.assertGreaterEqual(budget["recommended_bg_render_threads"], 1)
 
     def test_budget_small_nvidia_vram_falls_back_to_cpu(self):
         small_gpu = {
@@ -69,28 +70,46 @@ class SessionRegistryTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_register_priority_order_update_and_unregister(self):
-        self.registry.register_session(
-            session_id="worker-1", port=19001, kind="headless_worker", pid=os.getpid()
-        )
-        self.registry.register_session(
-            session_id="primary-1", port=19003, kind="headless_primary", pid=os.getpid()
-        )
+    def test_register_update_hip_match_and_unregister(self):
         self.registry.register_session(
             session_id="gui-1", port=19005, kind="gui", pid=os.getpid(), hip_file="/shots/a.hip"
         )
+        self.registry.register_session(
+            session_id="gui-2", port=19007, kind="gui", pid=os.getpid(), hip_file="/shots/pass9j.hip"
+        )
         sessions = self.registry.list_sessions()
-        self.assertEqual([s["session_id"] for s in sessions], ["gui-1", "primary-1", "worker-1"])
+        self.assertEqual({s["session_id"] for s in sessions}, {"gui-1", "gui-2"})
 
-        resolved = self.registry.resolve_session()
-        self.assertEqual(resolved["session_id"], "gui-1")
+        self.assertEqual(self.registry.resolve_session(hip_file="/shots/pass9j.hip")["session_id"], "gui-2")
+        self.assertEqual(self.registry.resolve_session(hip_file="pass9j.hip")["session_id"], "gui-2")
 
         updated = self.registry.update_session("gui-1", hip_file="/shots/b.hip", metadata={"frame": 42})
         self.assertEqual(updated["hip_file"], "/shots/b.hip")
         self.assertEqual(updated["metadata"]["frame"], 42)
 
         self.assertTrue(self.registry.unregister_session("gui-1"))
-        self.assertEqual(self.registry.resolve_session()["session_id"], "primary-1")
+        self.assertEqual(self.registry.resolve_session()["session_id"], "gui-2")
+
+    def test_auto_prunes_legacy_headless_records(self):
+        self.registry.register_session(
+            session_id="gui-live", port=19005, kind="gui", pid=os.getpid(), hip_file="/shots/live.hip"
+        )
+        legacy_path = os.path.join(self.tmp.name, "legacy-headless.json")
+        with open(legacy_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "session_id": "legacy-headless",
+                    "host": "127.0.0.1",
+                    "port": 19003,
+                    "status_port": 19004,
+                    "kind": "headless_primary",
+                    "pid": os.getpid(),
+                },
+                handle,
+            )
+        sessions = self.registry.list_sessions(prune_dead=True)
+        self.assertEqual([s["session_id"] for s in sessions], ["gui-live"])
+        self.assertFalse(os.path.exists(legacy_path))
 
     def test_prunes_dead_pids(self):
         self.assertTrue(pid_is_alive(os.getpid()))
@@ -107,9 +126,10 @@ class SessionRegistryTests(unittest.TestCase):
         self.assertEqual(fallback["port"], 9900)
         self.assertEqual(fallback["status_port"], 9901)
 
-    def test_rejects_invalid_kind_and_missing_session(self):
-        with self.assertRaises(ValueError):
-            self.registry.register_session(kind="bogus")
+    def test_rejects_non_gui_kinds_and_missing_session(self):
+        for bad_kind in ("headless_worker", "headless_primary", "bogus"):
+            with self.assertRaises(ValueError):
+                self.registry.register_session(kind=bad_kind)
         with self.assertRaises(ValueError):
             self.registry.resolve_session(session_id="missing-id")
 

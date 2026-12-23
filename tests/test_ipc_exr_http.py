@@ -106,16 +106,18 @@ class IpcExrHttpTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 hr = await client.get("/health")
                 self.assertEqual(hr.status_code, 200)
-                self.assertEqual(hr.json()["version"], "3.1.0")
-                self.assertEqual(hr.json()["protocol_version"], 5)
+                self.assertEqual(hr.json()["version"], "3.2.0")
+                self.assertEqual(hr.json()["protocol_version"], 6)
 
                 init_r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual(init_r.json()["result"]["serverInfo"]["version"], "3.1.0")
+                self.assertEqual(init_r.json()["result"]["serverInfo"]["version"], "3.2.0")
 
                 tools_r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tool_names = {t["name"] for t in tools_r.json()["result"]["tools"]}
                 self.assertIn("apply_graph_patch", tool_names)
                 self.assertIn("render_inspection_passes", tool_names)
+                self.assertNotIn("manage_worker_pool", tool_names)
+                self.assertNotIn("run_in_worker", tool_names)
 
                 ok_call = await client.post(
                     "/mcp",
@@ -128,11 +130,11 @@ class IpcExrHttpTests(unittest.TestCase):
 
                 err_call = await client.post(
                     "/mcp",
-                    json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "manage_worker_pool", "arguments": {"action": "bad"}}},
+                    json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "select_session", "arguments": {"session_id": "missing-gui-session"}}},
                 )
                 self.assertTrue(err_call.json()["result"]["isError"])
                 err_body = json.loads(err_call.json()["result"]["content"][0]["text"])
-                self.assertEqual(err_body["error"]["code"], "invalid_argument")
+                self.assertEqual(err_body["error"]["code"], "session_select_failed")
 
                 res_r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 5, "method": "resources/list"})
                 uris = {r["uri"] for r in res_r.json()["result"]["resources"]}

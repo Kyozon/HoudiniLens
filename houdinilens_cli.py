@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Command-line management utility for HoudiniLens v2.0.
+"""Command-line management utility for HoudiniLens v3.2.0 (live-GUI-only).
 
 Commands:
-  doctor           Probe hardware, Houdini binaries, Python/MCP env, and port availability.
+  doctor           Probe hardware, Houdini binaries, live GUI sessions, and port status.
   install-package  Install (or uninstall) a zero-clobber Houdini packages/HoudiniLens.json.
   generate-config  Emit MCP client config for Claude, Cursor, Codex, VS Code, Gemini, or Antigravity.
-  sessions         List or prune registered live Houdini sessions.
+  sessions         List or prune registered live Houdini GUI sessions.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def build_doctor_report(port: int = 9877) -> Dict[str, Any]:
     except ImportError:
         mcp_installed = False
     return {
-        "houdinilens_version": "3.1.0",
+        "houdinilens_version": "3.2.0",
         "repo_root": str(REPO_ROOT),
         "python": sys.version.split()[0],
         "mcp_package_installed": mcp_installed,
@@ -161,9 +161,10 @@ def generate_client_config(
         return {"format": "json", "config": {"mcpServers": {"houdinilens": http_entry}}}
 
     env_block = {
-        "HOUDINILENS_PORT": str(int(port)),
         "HOUDINILENS_TOOL_MODE": tool_mode,
     }
+    if int(port) != 9877:
+        env_block["HOUDINILENS_PORT"] = str(int(port))
     args = ["--directory", root, "run", "python", "houdini_mcp_server.py"]
     if transport == "sse":
         args += ["--transport", "sse"]
@@ -179,12 +180,13 @@ def generate_client_config(
         return {"format": "json", "config": {"servers": {"houdinilens": {"type": "stdio", **entry}}}}
     if client_key == "codex":
         args_toml = ", ".join(json.dumps(a) for a in entry["args"])
+        port_line = f'HOUDINILENS_PORT = "{int(port)}"\n' if int(port) != 9877 else ""
         toml = (
             "[mcp_servers.houdinilens]\n"
             f'command = "uv"\n'
             f"args = [{args_toml}]\n\n"
             "[mcp_servers.houdinilens.env]\n"
-            f'HOUDINILENS_PORT = "{int(port)}"\n'
+            f"{port_line}"
             f'HOUDINILENS_TOOL_MODE = "{tool_mode}"\n'
         )
         return {"format": "toml", "config": toml}
@@ -197,16 +199,17 @@ def generate_client_config(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="houdinilens",
-        description="HoudiniLens v3.0 management CLI",
+        description="HoudiniLens v3.2.0 live-GUI management CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check hardware, Houdini binaries, and port status.")
+    p_doc = sub.add_parser("doctor", help="Check hardware, Houdini binaries, live GUI sessions, and port status.")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
     p_doc.add_argument("--port", type=int, default=int(os.getenv("HOUDINILENS_PORT", "9877")))
 
-    p_inst = sub.add_parser("install-package", help="Install zero-clobber Houdini package manifest.")
-    p_inst.add_argument("--autostart", action="store_true", default=False)
+    p_inst = sub.add_parser("install-package", help="Install zero-clobber Houdini GUI autostart package manifest.")
+    p_inst.add_argument("--autostart", action="store_true", dest="autostart", default=True)
+    p_inst.add_argument("--no-autostart", action="store_false", dest="autostart")
     p_inst.add_argument("--houdini-version", default="22.0")
     p_inst.add_argument("--pref-dir", default=None)
     p_inst.add_argument("--port", type=int, default=9877)
@@ -225,7 +228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cfg.add_argument("--http-port", type=int, default=8765)
     p_cfg.add_argument("--write", default=None, help="Optional file path to write the config.")
 
-    p_sess = sub.add_parser("sessions", help="List or prune registered Houdini sessions.")
+    p_sess = sub.add_parser("sessions", help="List or prune registered live Houdini GUI sessions.")
     p_sess.add_argument("--list", action="store_true", dest="do_list")
     p_sess.add_argument("--prune", action="store_true")
 
@@ -240,14 +243,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             cpu = hw["cpu"]
             mem = hw["memory"]
             budget = hw["budget_gui_active"]
-            print(f"HoudiniLens v{report['houdinilens_version']} ({report['repo_root']})")
+            print(f"HoudiniLens v{report['houdinilens_version']} ({report['repo_root']}) [live-GUI-only]")
             print(f"  Python: {report['python']} | MCP installed: {report['mcp_package_installed']}")
             print(f"  CPU: {cpu['logical_cores']} logical / {cpu['physical_cores']} physical ({cpu['architecture']})")
             print(f"  RAM: {mem['total_ram_mb']} MB total / {mem['available_ram_mb']} MB available")
             print(f"  GPUs: {len(hw['gpus'])} detected | Karma recommendation: {budget['recommended_karma_engine']}")
-            print(f"  Recommended hython workers (GUI active): {budget['recommended_hython_workers']} ({budget['recommended_threads_per_worker']} threads each)")
+            print(f"  Background render threads (GUI headroom reserved): {budget['recommended_bg_render_threads']}")
             print(f"  Ports: {args.port} listening={report['command_port_listening']} | {args.port + 1} listening={report['status_port_listening']}")
-            print(f"  Registered sessions: {len(report['registered_sessions'])}")
+            print(f"  Live GUI sessions: {len(report['registered_sessions'])}")
+            for sess in report["registered_sessions"]:
+                print(f"    - {sess.get('session_id')} @ {sess.get('host')}:{sess.get('port')} hip={sess.get('hip_file') or '(untitled)'}")
         return 0
 
     if args.command == "install-package":

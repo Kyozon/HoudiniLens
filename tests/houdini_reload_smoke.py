@@ -76,6 +76,8 @@ def main():
     check(not hou.isUIAvailable(), "Run this smoke test in a separate headless hython process")
     app = ensure_qcore_application()
     previous_port = os.environ.get("HOUDINILENS_PORT")
+    previous_allow_non_ui = os.environ.get("HOUDINILENS_ALLOW_NON_UI_TEST")
+    os.environ.setdefault("HOUDINILENS_ALLOW_NON_UI_TEST", "1")
     prior_session_server = getattr(hou.session, "houdinimcp_server", None)
     port = free_loopback_port_pair()
     os.environ["HOUDINILENS_PORT"] = str(port)
@@ -208,6 +210,10 @@ def main():
             os.environ.pop("HOUDINILENS_PORT", None)
         else:
             os.environ["HOUDINILENS_PORT"] = previous_port
+        if previous_allow_non_ui is None:
+            os.environ.pop("HOUDINILENS_ALLOW_NON_UI_TEST", None)
+        else:
+            os.environ["HOUDINILENS_ALLOW_NON_UI_TEST"] = previous_allow_non_ui
 
 
 if __name__ == "__main__":

@@ -1,6 +1,15 @@
-# HoudiniLens v3.0 Architecture
+# HoudiniLens v3.2 Architecture
 
-HoudiniLens **v3.1.0** (protocol version **5**) completes all 6 v3.0 architectural pillars, integrates the reality-to-USD spatial metrology design from the Astra v18 handoff, and closes all Pass 9I district-scale production gaps while remaining 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
+HoudiniLens **v3.2.0** (protocol version **6**) transitions to a **pure live-GUI-latching** architecture (dropping headless `hython` daemons to eliminate split-brain `.hip` file conflicts), while preserving all 6 v3.0 architectural pillars and the Pass 9I district-scale production upgrades. It remains 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
+
+## What's New in v3.2.0 (Pure Live-GUI Latching)
+
+- **Headless `hython` Daemon Support Removed:** `HythonWorkerPool`, `_WorkerHandle`, `manage_worker_pool`, `run_in_worker`, `budget_headless_only`, and `run_headless_forever` are removed. Executing `houdinilens_workers.py` directly exits with status `2` and instructs the user to open Houdini GUI.
+- **GUI-Only Enforcement & Auto-Port-Stepping (`server.py`):** `_ensure_interactive_gui_session(hou)` refuses to start when `hou.isUIAvailable()` is `False` (unless `HOUDINILENS_ALLOW_NON_UI_TEST=1` is set for smoke tests). On port conflicts, `start()` auto-steps up to 16 port pairs (`9877`, `9879`, ...) and exports the bound port via `HOUDINILENS_PORT`.
+- **Live `.hip` Sync & Registry-First Auto-Latching (`houdinilens_sessions.py`, `houdini_mcp_server.py`):** `SessionRegistry` accepts only `kind="gui"` and auto-prunes legacy non-GUI JSON files when `prune_dead=True`. `server.py` syncs open `.hip` paths via `hou.hipFile.addEventCallback` (cleanly removed on `stop()`). `_active_target()` resets dead pinned PIDs and prefers live reachable GUI windows from `SessionRegistry` unless `HOUDINILENS_STRICT_PORT=1` is explicitly set. `select_session` supports `hip_file=` full-path or basename matching.
+- **Non-Clobbering Scene Management:** `manage_scene(action="load")` returns `loaded: false, already_open_in_gui: true` instead of reloading from disk when the requested `.hip` is already open (unless `force_reload=True`). `save` and `save_incremental` annotate `saved_in_live_gui: true`.
+- **In-Process `sweep_variants`:** Runs sequentially inside the latched live GUI (`concurrency_used: 1`, `execution_mode: "live_gui_in_process"`), refuses `hip_file` reloads (`hip_reload_disallowed_in_live_gui`), pre-snapshots touched node parameters via `inspect_nodes` (fallback `get_node_info` + `set_parameters` `changed[].old`), and restores them in `finally:`.
+- **Off-Thread Render Subprocesses Preserved:** `BackgroundSubprocessRunner` remains solely for cancellable `husk`/`hoiiotool` render subprocesses that never open `.hip` files, sized by `recommended_bg_render_threads` in `houdinilens_hardware.py`. `SocketLoopServerRunner` (aliased as `HeadlessServerRunner`) remains strictly for Qt-less unit tests.
 
 ## The Six Pillars
 

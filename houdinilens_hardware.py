@@ -402,7 +402,6 @@ def detect_hardware_profile(
         "detected_at": time.time(),
     }
     profile["budget_gui_active"] = compute_worker_budget(profile, gui_active=True)
-    profile["budget_headless_only"] = compute_worker_budget(profile, gui_active=False)
 
     if hou_module is None:
         with _CACHE_LOCK:
@@ -412,11 +411,11 @@ def detect_hardware_profile(
 
 
 def compute_worker_budget(profile: Dict[str, Any], gui_active: bool = True) -> Dict[str, Any]:
-    """Calculate conservative worker counts, threads/worker, and renderer defaults.
+    """Calculate conservative background render/cook thread counts and Karma engine defaults.
 
-    Reserves CPU cores and RAM for an interactive Houdini GUI when
-    ``gui_active=True`` so background workers accelerate throughput without
-    making the viewport sluggish or triggering OOM kills.
+    Always reserves CPU cores and RAM headroom for the artist's live Houdini GUI
+    window so background ``husk`` / ``hoiiotool`` jobs accelerate turnaround
+    without starving the viewport.
     """
     cpu = profile.get("cpu") or {}
     mem = profile.get("memory") or {}
@@ -424,7 +423,6 @@ def compute_worker_budget(profile: Dict[str, Any], gui_active: bool = True) -> D
     opencl = profile.get("opencl") or {}
 
     logical_cores = max(1, int(cpu.get("logical_cores") or 1))
-    physical_cores = max(1, int(cpu.get("physical_cores") or logical_cores))
     available_ram_mb = mem.get("available_ram_mb")
     total_ram_mb = mem.get("total_ram_mb")
     usable_ram_mb = available_ram_mb if available_ram_mb is not None else total_ram_mb
@@ -432,36 +430,6 @@ def compute_worker_budget(profile: Dict[str, Any], gui_active: bool = True) -> D
     # Reserve headroom for interactive Houdini GUI + OS.
     reserved_cores = 2 if (gui_active and logical_cores >= 6) else (1 if (gui_active and logical_cores >= 3) else 0)
     schedulable_cores = max(1, logical_cores - reserved_cores)
-
-    # Target ~4 threads per hython worker on big boxes, scaling cleanly on smaller ones.
-    if schedulable_cores <= 2:
-        cpu_worker_cap = 1
-    elif schedulable_cores <= 6:
-        cpu_worker_cap = 2
-    elif schedulable_cores <= 12:
-        cpu_worker_cap = 3
-    else:
-        cpu_worker_cap = min(8, max(2, physical_cores // 3))
-
-    # Each headless hython worker typically reserves ~2.5–3 GB RAM once cooking begins.
-    per_worker_ram_mb = 3072
-    if usable_ram_mb is not None:
-        ram_headroom_mb = 4096 if gui_active else 2048
-        ram_for_workers = max(0, int(usable_ram_mb) - ram_headroom_mb)
-        ram_worker_cap = max(1, ram_for_workers // per_worker_ram_mb) if ram_for_workers >= 1536 else 0
-    else:
-        ram_worker_cap = cpu_worker_cap
-
-    recommended_workers = min(cpu_worker_cap, ram_worker_cap)
-    # Never leave 0 workers recommended purely due to a tight synthetic RAM figure if total >= 8GB.
-    if recommended_workers == 0 and (total_ram_mb is None or total_ram_mb >= 8192):
-        recommended_workers = 1
-
-    threads_per_worker = (
-        max(1, schedulable_cores // max(1, recommended_workers))
-        if recommended_workers > 0
-        else schedulable_cores
-    )
 
     # Karma XPU recommendation: NVIDIA GPU >= 6 GB VRAM, or Apple Silicon unified >= 16 GB.
     recommended_karma_engine = "cpu"
@@ -490,13 +458,12 @@ def compute_worker_budget(profile: Dict[str, Any], gui_active: bool = True) -> D
         "gui_active": bool(gui_active),
         "schedulable_cores": schedulable_cores,
         "reserved_cores": reserved_cores,
-        "recommended_hython_workers": int(recommended_workers),
-        "recommended_threads_per_worker": int(threads_per_worker),
+        "recommended_bg_render_threads": int(schedulable_cores),
+        "recommended_threads_per_worker": int(schedulable_cores),
         "recommended_karma_engine": recommended_karma_engine,
         "karma_engine_reason": xpu_reason,
         "supports_opencl": supports_opencl,
         "usable_ram_mb": int(usable_ram_mb) if usable_ram_mb is not None else None,
-        "estimated_per_worker_ram_mb": per_worker_ram_mb,
     }
 
 

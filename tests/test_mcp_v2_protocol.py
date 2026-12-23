@@ -59,6 +59,9 @@ class McpV2ProtocolTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.prev_reg = bridge._session_registry
         self.prev_sel = bridge._selected_session
+        self.prev_env_port = os.environ.get("HOUDINILENS_PORT")
+        self.prev_strict_port = os.environ.get("HOUDINILENS_STRICT_PORT")
+        os.environ.pop("HOUDINILENS_STRICT_PORT", None)
         bridge._session_registry = SessionRegistry(runtime_dir=self.tmp.name)
         bridge._selected_session = None
         bridge._reset_connections()
@@ -69,12 +72,22 @@ class McpV2ProtocolTests(unittest.TestCase):
         bridge._reset_connections()
         bridge._session_registry = self.prev_reg
         bridge._selected_session = self.prev_sel
+        if self.prev_env_port is None:
+            os.environ.pop("HOUDINILENS_PORT", None)
+        else:
+            os.environ["HOUDINILENS_PORT"] = self.prev_env_port
+        if self.prev_strict_port is None:
+            os.environ.pop("HOUDINILENS_STRICT_PORT", None)
+        else:
+            os.environ["HOUDINILENS_STRICT_PORT"] = self.prev_strict_port
         self.tmp.cleanup()
 
     def test_tool_modes_and_opus_gating(self):
         full_tools = set(bridge.apply_tool_mode("full", enable_opus=False))
         self.assertIn("author_node_code", full_tools)
         self.assertIn("sweep_variants", full_tools)
+        self.assertNotIn("manage_worker_pool", full_tools)
+        self.assertNotIn("run_in_worker", full_tools)
         self.assertNotIn("opus_create_model", full_tools)
 
         with_opus = set(bridge.apply_tool_mode("full", enable_opus=True))
@@ -97,15 +110,15 @@ class McpV2ProtocolTests(unittest.TestCase):
         req = mcp_types.CallToolRequest(
             method="tools/call",
             params=mcp_types.CallToolRequestParams(
-                name="manage_worker_pool",
-                arguments={"action": "invalid_action"},
+                name="select_session",
+                arguments={"session_id": "missing-gui-session"},
             ),
         )
         resp = asyncio.run(bridge.mcp._mcp_server.request_handlers[mcp_types.CallToolRequest](req))
         self.assertTrue(resp.root.isError)
         parsed = json.loads(resp.root.content[0].text)
         self.assertEqual(parsed["status"], "error")
-        self.assertEqual(parsed["error"]["code"], "invalid_argument")
+        self.assertEqual(parsed["error"]["code"], "session_select_failed")
 
     def test_mcp_resources_and_prompts_registered(self):
         resources = asyncio.run(bridge.mcp.list_resources())
@@ -140,7 +153,11 @@ class McpV2ProtocolTests(unittest.TestCase):
             bridge._reset_connections()
             caps = bridge.get_session_capabilities(None)
             self.assertEqual(caps["status"], "success")
-            self.assertEqual(caps["result"]["extension_version"], [3, 1, 0])
+            self.assertEqual(caps["result"]["extension_version"], [3, 2, 0])
+            self.assertEqual(caps["result"]["protocol_version"], 6)
+            self.assertEqual(caps["result"]["session_kind"], "gui")
+            self.assertEqual(caps["result"]["execution_mode"], "live_gui_only")
+            self.assertFalse(caps["result"]["headless_supported"])
             self.assertIn("author_node_code", caps["result"]["operations"])
             self.assertIn("configure_hda_interface", caps["result"]["operations"])
             self.assertIn("set_material_parameters", caps["result"]["operations"])
@@ -333,7 +350,7 @@ class McpV2ProtocolTests(unittest.TestCase):
             self.assertTrue(created[0].enabled)
             self.assertEqual(srv.timer.interval, 25)
 
-            client = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            client = socket.create_connection(("127.0.0.1", srv.port), timeout=1.0)
             from houdinilens_transport import encode_frame
             client.sendall(encode_frame({"type": "get_session_capabilities", "params": {}}))
             srv._process_server()
@@ -482,6 +499,9 @@ class McpV2ProtocolTests(unittest.TestCase):
 
     def test_multi_session_routing_list_select_and_reset(self):
         mod = load_server_module()
+        with self.assertRaises(ValueError):
+            mod.HoudiniMCPServer(session_kind="headless_primary")
+
         runners = []
         ports = []
         for _ in range(2):
@@ -489,33 +509,49 @@ class McpV2ProtocolTests(unittest.TestCase):
             p.bind(("127.0.0.1", 0))
             ports.append(p.getsockname()[1])
             p.close()
-        srv_gui = mod.HoudiniMCPServer(host="127.0.0.1", port=ports[0], session_kind="gui", session_id="sess-gui")
-        srv_hl = mod.HoudiniMCPServer(host="127.0.0.1", port=ports[1], session_kind="headless_primary", session_id="sess-hl")
-        srv_gui._session_registry = bridge._session_registry
-        srv_hl._session_registry = bridge._session_registry
-        old_env_port = os.environ.pop("HOUDINILENS_PORT", None)
+        srv_a = mod.HoudiniMCPServer(host="127.0.0.1", port=ports[0], session_kind="gui", session_id="sess-gui-a")
+        srv_b = mod.HoudiniMCPServer(host="127.0.0.1", port=ports[1], session_kind="gui", session_id="sess-gui-b")
+        srv_a._session_registry = bridge._session_registry
+        srv_b._session_registry = bridge._session_registry
+        os.environ.pop("HOUDINILENS_PORT", None)
+        os.environ.pop("HOUDINILENS_STRICT_PORT", None)
         try:
-            for s in (srv_gui, srv_hl):
+            for s in (srv_a, srv_b):
                 r = HeadlessServerRunner(s, poll_interval=0.01)
                 r.start_in_thread()
                 runners.append(r)
+            bridge._session_registry.update_session("sess-gui-a", hip_file="/shots/city_a.hip")
+            bridge._session_registry.update_session("sess-gui-b", hip_file="/shots/city_b.hip")
+
             listed = bridge.list_sessions(None)
-            ids = [s["session_id"] for s in listed["result"]["sessions"]]
-            self.assertEqual(ids, ["sess-gui", "sess-hl"])
+            ids = {s["session_id"] for s in listed["result"]["sessions"]}
+            self.assertEqual(ids, {"sess-gui-a", "sess-gui-b"})
 
-            # Pin to headless session.
-            pin = bridge.select_session(None, session_id="sess-hl")
-            self.assertEqual(pin["status"], "success")
-            caps_hl = bridge.get_session_capabilities(None)
-            self.assertEqual(caps_hl["result"]["session_id"], "sess-hl")
+            # Pin by hip_file basename.
+            pin_base = bridge.select_session(None, hip_file="city_b.hip")
+            self.assertEqual(pin_base["status"], "success")
+            self.assertEqual(pin_base["result"]["session"]["session_id"], "sess-gui-b")
+            caps_b = bridge.get_session_capabilities(None)
+            self.assertEqual(caps_b["result"]["session_id"], "sess-gui-b")
 
-            # Reset to default auto (GUI has higher priority).
-            bridge.select_session(None)
-            caps_gui = bridge.get_session_capabilities(None)
-            self.assertEqual(caps_gui["result"]["session_id"], "sess-gui")
+            # Pin by full hip_file path.
+            pin_full = bridge.select_session(None, hip_file="/shots/city_a.hip")
+            self.assertEqual(pin_full["status"], "success")
+            self.assertEqual(pin_full["result"]["session"]["session_id"], "sess-gui-a")
+            caps_a = bridge.get_session_capabilities(None)
+            self.assertEqual(caps_a["result"]["session_id"], "sess-gui-a")
+
+            # Reset to auto-latch mode.
+            reset = bridge.select_session(None)
+            self.assertEqual(reset["status"], "success")
+            self.assertEqual(reset["result"]["mode"], "auto_latch_gui")
+
+            # Registry-first auto-latching overrides stale HOUDINILENS_PORT when not strict.
+            os.environ["HOUDINILENS_PORT"] = "19999"
+            _, latched_port, _ = bridge._active_target()
+            self.assertIn(latched_port, {ports[0], ports[1]})
+            self.assertNotEqual(latched_port, 19999)
         finally:
-            if old_env_port is not None:
-                os.environ["HOUDINILENS_PORT"] = old_env_port
             for r in runners:
                 r.stop()
 

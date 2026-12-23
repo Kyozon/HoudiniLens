@@ -1,7 +1,8 @@
 import hou
-from .server import HoudiniMCPServer
+from .server import HoudiniMCPServer, _ensure_interactive_gui_session
 
 def start_server():
+    _ensure_interactive_gui_session(hou)
     if not hasattr(hou.session, "houdinimcp_server") or hou.session.houdinimcp_server is None:
         hou.session.houdinimcp_server = HoudiniMCPServer()
         hou.session.houdinimcp_server.start()

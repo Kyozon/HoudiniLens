@@ -49,7 +49,7 @@ try:
     from .houdinilens_recipes import RecipeCatalogMixin
     from .houdinilens_hardware import detect_hardware_profile
     from .houdinilens_sessions import SessionRegistry
-    from .houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
+    from .houdinilens_workers import BackgroundSubprocessRunner
     from .houdinilens_docs import search_houdini_docs as _search_houdini_docs
     from .houdinilens_vision import (
         analyze_image_framing as _analyze_image_framing,
@@ -71,7 +71,7 @@ except ImportError:
     from houdinilens_recipes import RecipeCatalogMixin
     from houdinilens_hardware import detect_hardware_profile
     from houdinilens_sessions import SessionRegistry
-    from houdinilens_workers import BackgroundSubprocessRunner, HeadlessServerRunner
+    from houdinilens_workers import BackgroundSubprocessRunner
     from houdinilens_docs import search_houdini_docs as _search_houdini_docs
     from houdinilens_vision import (
         analyze_image_framing as _analyze_image_framing,
@@ -90,9 +90,21 @@ except ImportError:
 print("HoudiniMCPRender module loaded successfully.")
 
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (3, 1, 0)
-EXTENSION_DESCRIPTION = "Co-edit, validate, profile, calibrate, Karma-inspect, and visually review live SideFX Houdini sessions via MCP v3.1"
-PROTOCOL_VERSION = 5
+EXTENSION_VERSION = (3, 2, 0)
+EXTENSION_DESCRIPTION = "Live-GUI-only HoudiniLens MCP server for co-editing, validating, calibrating, Karma-inspecting, and reviewing interactive SideFX Houdini sessions (v3.2)"
+PROTOCOL_VERSION = 6
+
+
+def _ensure_interactive_gui_session(hou_mod):
+    """Refuse to start inside headless ``hython`` unless explicitly opted into unit/smoke testing."""
+    if os.getenv("HOUDINILENS_ALLOW_NON_UI_TEST") == "1":
+        return
+    if hou_mod is not None and callable(getattr(hou_mod, "isUIAvailable", None)):
+        if not bool(hou_mod.isUIAvailable()):
+            raise RuntimeError(
+                "HoudiniLens v3.2+ runs exclusively inside an interactive Houdini GUI session "
+                "(hou.isUIAvailable() is False). Open your scene in Houdini GUI instead of running headless hython."
+            )
 
 
 class HoudiniMCPServer(
@@ -131,9 +143,10 @@ class HoudiniMCPServer(
         "apply_subgraph_recipe", "solve_reference_camera",
     })
 
-    def __init__(self, host='localhost', port=None, session_kind=None, session_id=None):
+    def __init__(self, host='localhost', port=None, session_kind=None, session_id=None, auto_port_fallback=True):
         self.host = host
         self.port = int(port if port is not None else os.getenv("HOUDINILENS_PORT", "9877"))
+        self._auto_port_fallback = bool(auto_port_fallback)
         self.running = False
         self.socket = None
         self.client = None
@@ -156,19 +169,17 @@ class HoudiniMCPServer(
         self.bg_runner = BackgroundSubprocessRunner(max_workers=4)
         self._session_registry = SessionRegistry()
         self._session_id = str(session_id or os.getenv("HOUDINILENS_SESSION_ID") or uuid.uuid4())
-        if session_kind:
-            self._session_kind = session_kind
-        else:
-            env_kind = os.getenv("HOUDINILENS_SESSION_KIND")
-            if env_kind in {"gui", "headless_primary", "headless_worker"}:
-                self._session_kind = env_kind
-            else:
-                ui_ok = False
-                try:
-                    ui_ok = bool(hou.isUIAvailable()) if hasattr(hou, "isUIAvailable") else False
-                except Exception:
-                    ui_ok = False
-                self._session_kind = "gui" if ui_ok else "headless_primary"
+        self._hip_callback_registered = False
+        requested_kind = session_kind if session_kind is not None else os.getenv("HOUDINILENS_SESSION_KIND")
+        if requested_kind and requested_kind != "gui":
+            raise ValueError(
+                f"HoudiniLens v3.2+ supports only 'gui' sessions; got {requested_kind!r}. "
+                "Headless hython sessions have been removed to prevent split-brain .hip file conflicts."
+            )
+        self._session_kind = "gui"
+
+    def _on_hip_file_event(self, event_type=None):
+        self._register_in_registry()
 
     @staticmethod
     def _qt_read_notifier_type():
@@ -228,7 +239,7 @@ class HoudiniMCPServer(
                 host=self.host,
                 port=self.port,
                 status_port=self.port + 1,
-                kind=self._session_kind,
+                kind="gui",
                 session_id=self._session_id,
                 pid=os.getpid(),
                 hip_file=hip_file,
@@ -246,18 +257,60 @@ class HoudiniMCPServer(
             pass
 
     def start(self):
-        """Begin listening on the given port; uses QSocketNotifier + QTimer fallback."""
+        """Begin listening inside the live Houdini GUI; auto-steps port pair if occupied."""
+        _ensure_interactive_gui_session(hou)
         self.running = True
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        base_port = int(self.port)
+        max_attempts = 16 if (self._auto_port_fallback and base_port > 0) else 1
+        last_exc = None
+        bound = False
+
+        for attempt in range(max_attempts):
+            candidate_port = base_port + (2 * attempt) if base_port > 0 else 0
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((self.host, candidate_port))
+                sock.listen(self.MAX_CLIENTS)
+                sock.setblocking(False)
+                self.socket = sock
+                self.port = int(sock.getsockname()[1]) if candidate_port == 0 else candidate_port
+                self._start_status_server()
+                bound = True
+                break
+            except OSError as exc:
+                last_exc = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self.socket = None
+                if self.status_socket is not None:
+                    try:
+                        self.status_socket.close()
+                    except OSError:
+                        pass
+                    self.status_socket = None
+                self.status_running = False
+                if attempt + 1 < max_attempts:
+                    continue
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self.socket = None
+                break
+
+        if not bound:
+            print(f"Failed to start server: {last_exc}")
+            self.stop()
+            return
 
         try:
-            self.socket.bind((self.host, self.port))
-            self.socket.listen(self.MAX_CLIENTS)
-            self.socket.setblocking(False)
-            self._start_status_server()
+            os.environ["HOUDINILENS_PORT"] = str(self.port)
             self._attach_server_notifier()
-
             if hasattr(QtCore, "QTimer"):
                 self.timer = QtCore.QTimer()
                 self.timer.timeout.connect(self._process_server)
@@ -265,20 +318,35 @@ class HoudiniMCPServer(
                 self.timer.start(25)
 
             self._register_in_registry()
-            print(f"HoudiniLens v2.0 server started on {self.host}:{self.port} ({self._session_kind})")
+            if (
+                not self._hip_callback_registered
+                and hasattr(hou, "hipFile")
+                and callable(getattr(hou.hipFile, "addEventCallback", None))
+            ):
+                try:
+                    hou.hipFile.addEventCallback(self._on_hip_file_event)
+                    self._hip_callback_registered = True
+                except Exception:
+                    pass
+            print(f"HoudiniLens v3.2.0 server started on {self.host}:{self.port} (gui)")
         except Exception as e:
             print(f"Failed to start server: {str(e)}")
             self.stop()
 
-    def run_headless_forever(self, poll_interval=0.05):
-        """Serve requests in a Qt-free ``selectors`` event loop (for ``hython`` workers)."""
-        runner = HeadlessServerRunner(self, poll_interval=poll_interval)
-        runner.serve_forever()
-
     def stop(self):
-        """Stop listening; close sockets, notifiers, timers, and background workers."""
+        """Stop listening; close sockets, notifiers, timers, callbacks, and registry entry."""
         self.running = False
         self.status_running = False
+        if (
+            self._hip_callback_registered
+            and hasattr(hou, "hipFile")
+            and callable(getattr(hou.hipFile, "removeEventCallback", None))
+        ):
+            try:
+                hou.hipFile.removeEventCallback(self._on_hip_file_event)
+            except Exception:
+                pass
+            self._hip_callback_registered = False
         if self.server_notifier is not None:
             try:
                 self.server_notifier.setEnabled(False)
@@ -2288,10 +2356,13 @@ class HoudiniMCPServer(
                 "total_ram_mb": (profile.get("memory") or {}).get("total_ram_mb"),
                 "gpu_count": len(profile.get("gpus") or ()),
                 "recommended_karma_engine": (profile.get("budget_gui_active") or {}).get("recommended_karma_engine"),
-                "recommended_hython_workers": (profile.get("budget_gui_active") or {}).get("recommended_hython_workers"),
+                "recommended_bg_render_threads": (profile.get("budget_gui_active") or {}).get("recommended_bg_render_threads"),
             }
         except Exception:
             hw = {}
+        hip_file = ""
+        if hasattr(hou, "hipFile") and callable(getattr(hou.hipFile, "name", None)):
+            hip_file = str(hou.hipFile.name() or "")
         return {
             "houdini_version": houdini_version,
             "python_version": sys.version.split()[0],
@@ -2300,7 +2371,10 @@ class HoudiniMCPServer(
             "protocol_version": PROTOCOL_VERSION,
             "session_id": self._session_id,
             "graph_session_token": self._graph_session(),
-            "session_kind": self._session_kind,
+            "session_kind": "gui",
+            "execution_mode": "live_gui_only",
+            "headless_supported": False,
+            "hip_file": hip_file,
             "patch_scope": "direct_children_or_nested",
             "patch_recovery": "journaled_with_delete_and_rich_parms",
             "operations": sorted(self._command_handlers()),
@@ -3765,6 +3839,7 @@ class HoudiniMCPServer(
         filepath=None,
         ignore_unsaved=False,
         output_subdir=None,
+        force_reload=False,
     ):
         """Manage HIP file info, safe save, incremental ``_v###`` versioning, load, and output folders."""
         act = str(action or "info").strip().lower()
@@ -3785,7 +3860,7 @@ class HoudiniMCPServer(
                 raise ValueError("Specify filepath for saving an untitled HIP scene")
             hip_file.save(file_name=target)
             self._register_in_registry()
-            return {"action": "save", "filepath": target, "saved": True}
+            return {"action": "save", "filepath": target, "saved": True, "saved_in_live_gui": True}
         if act == "save_incremental":
             if not current_path or current_path.lower() == "untitled.hip":
                 raise ValueError("Cannot incrementally version an untitled HIP; use action='save' with filepath first")
@@ -3808,10 +3883,20 @@ class HoudiniMCPServer(
                 "filepath": candidate,
                 "version": next_ver,
                 "saved": True,
+                "saved_in_live_gui": True,
             }
         if act == "load":
             if not filepath:
                 raise ValueError("filepath is required for action='load'")
+            if current_path and os.path.abspath(str(filepath)) == os.path.abspath(current_path) and not bool(force_reload):
+                return {
+                    "action": "load",
+                    "filepath": current_path,
+                    "loaded": False,
+                    "already_open_in_gui": True,
+                    "has_unsaved_changes": bool(self._safe_call(hip_file, "hasUnsavedChanges", False)),
+                    "note": "Scene is already open in the latched Houdini GUI session; skipped disk reload to preserve live GUI state.",
+                }
             if not os.path.isfile(filepath):
                 raise FileNotFoundError(f"HIP file not found: {filepath}")
             has_unsaved = bool(self._safe_call(hip_file, "hasUnsavedChanges", False))

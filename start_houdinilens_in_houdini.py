@@ -41,7 +41,9 @@ try:
     for name in old_modules:
         del sys.modules[name]
     import HoudiniLens
+    from HoudiniLens.server import _ensure_interactive_gui_session
     from HoudiniLens.houdinilens_reload import transfer_reload_state
+    _ensure_interactive_gui_session(hou)
     replacement = HoudiniLens.HoudiniMCPServer(port=PORT)
     if old_server:
         old_server.stop()
@@ -50,7 +52,7 @@ try:
     if not replacement.running:
         raise RuntimeError("The replacement HoudiniLens server could not start.")
     hou.session.houdinimcp_server = replacement
-    os.environ["HOUDINILENS_PORT"] = str(PORT)
+    os.environ["HOUDINILENS_PORT"] = str(replacement.port)
 except Exception:
     if replacement:
         replacement.stop()

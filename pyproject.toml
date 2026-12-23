@@ -1,7 +1,7 @@
 [project]
 name = "houdinilens"
-version = "3.1.0"
-description = "Dual-engine + Streamable HTTP MCP interface for co-editing, reality-to-USD metrology, Copernicus/APEX/TOPs, temporal guardrails, and recipe workflows in SideFX Houdini"
+version = "3.2.0"
+description = "Live-GUI-only MCP interface for co-editing, reality-to-USD metrology, Copernicus/APEX/TOPs, temporal guardrails, and recipe workflows in SideFX Houdini"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

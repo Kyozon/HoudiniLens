@@ -1,9 +1,9 @@
-"""Multi-session discovery and registry for HoudiniLens v2.0.
+"""Live Houdini GUI session discovery and registry for HoudiniLens v3.2.0.
 
-Stores one atomic JSON record per active Houdini GUI or headless ``hython``
-session under ``$HOUDINILENS_RUNTIME_DIR`` (defaulting to
-``~/.houdinilens/sessions``). Agents can discover, route across, and target
-multiple open Houdini windows and background workers safely.
+Stores one atomic JSON record per active interactive Houdini GUI session under
+``$HOUDINILENS_RUNTIME_DIR`` (defaulting to ``~/.houdinilens/sessions``).
+Headless ``hython`` sessions are rejected and legacy non-GUI entries are
+automatically pruned so MCP clients always latch onto the artist's open GUI.
 """
 
 from __future__ import annotations
@@ -21,8 +21,6 @@ from typing import Any, Dict, List, Optional
 
 _KIND_PRIORITY = {
     "gui": 0,
-    "headless_primary": 1,
-    "headless_worker": 2,
 }
 
 
@@ -80,13 +78,23 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_epoch(value: Any) -> float:
+    if not value:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return float(dt.timestamp())
+    except Exception:
+        return 0.0
+
+
 def _safe_filename(session_id: str) -> str:
     cleaned = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(session_id))
     return f"{cleaned or 'session'}.json"
 
 
 class SessionRegistry:
-    """File-backed atomic registry of active HoudiniLens sessions."""
+    """File-backed atomic registry of active interactive Houdini GUI sessions."""
 
     def __init__(self, runtime_dir: Optional[os.PathLike[str] | str] = None):
         self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else None
@@ -130,12 +138,15 @@ class SessionRegistry:
         pid: Optional[int] = None,
         hip_file: str = "",
         houdini_version: Optional[str] = None,
-        protocol_version: int = 3,
+        protocol_version: int = 6,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Atomically register or overwrite a session entry."""
-        if kind not in _KIND_PRIORITY:
-            raise ValueError(f"Unsupported session kind: {kind}")
+        """Atomically register or overwrite a live Houdini GUI session entry."""
+        if kind != "gui":
+            raise ValueError(
+                f"Unsupported session kind: {kind!r}. HoudiniLens v3.2+ supports only 'gui' sessions "
+                "(headless hython support has been removed)."
+            )
         sid = str(session_id or uuid.uuid4())
         now = _utc_now()
         record: Dict[str, Any] = {
@@ -143,7 +154,7 @@ class SessionRegistry:
             "host": str(host),
             "port": int(port),
             "status_port": int(status_port if status_port is not None else int(port) + 1),
-            "kind": kind,
+            "kind": "gui",
             "pid": int(pid if pid is not None else os.getpid()),
             "hip_file": str(hip_file or ""),
             "houdini_version": houdini_version,
@@ -156,7 +167,11 @@ class SessionRegistry:
         return dict(record)
 
     def update_session(self, session_id: str, **updates: Any) -> Optional[Dict[str, Any]]:
-        """Merge updates into an existing session record atomically."""
+        """Merge updates into an existing GUI session record atomically."""
+        if "kind" in updates and updates["kind"] != "gui":
+            raise ValueError(
+                f"Unsupported session kind: {updates['kind']!r}. HoudiniLens v3.2+ supports only 'gui' sessions."
+            )
         path = self._record_path(session_id)
         if not path.is_file():
             return None
@@ -196,7 +211,13 @@ class SessionRegistry:
         probe_live: bool = False,
         kind: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Return active sessions ordered by GUI > headless_primary > headless_worker."""
+        """Return active GUI sessions ordered by liveness, reachability, and most recent activity.
+
+        Legacy non-``gui`` records (e.g., leftover v3.0/v3.1 headless ``hython``
+        entries) are automatically pruned when ``prune_dead=True`` or skipped.
+        """
+        if kind is not None and kind != "gui":
+            return []
         records: List[Dict[str, Any]] = []
         directory = self.runtime_dir
         for entry in list(directory.glob("*.json")):
@@ -211,6 +232,14 @@ class SessionRegistry:
                         pass
                 continue
             if not isinstance(record, dict) or not record.get("session_id"):
+                continue
+
+            if record.get("kind") != "gui":
+                if prune_dead:
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
                 continue
 
             pid = int(record.get("pid") or 0)
@@ -231,15 +260,13 @@ class SessionRegistry:
                     str(record.get("host") or "localhost"),
                     int(record.get("port") or 9877),
                 )
-            if kind and record.get("kind") != kind:
-                continue
             records.append(record)
 
         records.sort(
             key=lambda item: (
                 not bool(item.get("alive", True)),
-                _KIND_PRIORITY.get(str(item.get("kind") or ""), 99),
-                str(item.get("started_at") or ""),
+                not bool(item.get("reachable", True)),
+                -_parse_iso_epoch(item.get("updated_at") or item.get("started_at")),
                 int(item.get("port") or 0),
             )
         )
@@ -249,17 +276,36 @@ class SessionRegistry:
         self,
         session_id: Optional[str] = None,
         *,
+        hip_file: Optional[str] = None,
+        probe_live: bool = False,
         default_host: str = "localhost",
         default_port: int = 9877,
     ) -> Dict[str, Any]:
-        """Resolve an explicit session ID, or pick the best live registered session."""
-        sessions = self.list_sessions(prune_dead=True, probe_live=False)
+        """Resolve a live GUI session by ``session_id``, ``hip_file``, or most recently active window."""
+        sessions = self.list_sessions(prune_dead=True, probe_live=probe_live)
         if session_id:
             for item in sessions:
                 if item.get("session_id") == session_id:
                     return item
-            raise ValueError(f"Session not found or no longer alive: {session_id}")
-        if sessions:
+            raise ValueError(f"Live GUI session not found or no longer alive: {session_id}")
+        if hip_file:
+            target_abs = os.path.normcase(os.path.abspath(str(hip_file)))
+            target_base = os.path.basename(str(hip_file)).lower()
+            candidates = [s for s in sessions if s.get("reachable") is not False] if probe_live else sessions
+            for item in candidates:
+                item_hip = str(item.get("hip_file") or "")
+                if item_hip and os.path.normcase(os.path.abspath(item_hip)) == target_abs:
+                    return item
+            for item in candidates:
+                item_hip = str(item.get("hip_file") or "")
+                if item_hip and os.path.basename(item_hip).lower() == target_base:
+                    return item
+            raise ValueError(f"No live Houdini GUI session has '{hip_file}' open.")
+        if probe_live:
+            reachable = [s for s in sessions if s.get("reachable") is not False]
+            if reachable:
+                return reachable[0]
+        elif sessions:
             return sessions[0]
         return {
             "session_id": None,

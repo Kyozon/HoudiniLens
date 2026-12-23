@@ -43,8 +43,7 @@ from houdinilens_contracts import failure, normalize_response, success
 from houdinilens_tool_models import GraphOperation
 from houdinilens_transport import JsonStreamDecoder, encode_frame
 from houdinilens_hardware import detect_hardware_profile
-from houdinilens_sessions import SessionRegistry
-from houdinilens_workers import HythonWorkerPool
+from houdinilens_sessions import SessionRegistry, pid_is_alive
 from houdinilens_docs import list_doc_topics, search_houdini_docs as _local_search_docs
 from houdinilens_vision import (
     compare_images as _local_compare_images,
@@ -578,19 +577,11 @@ class HoudiniConnection:
             )
 
 
-# Global Houdini connection, session routing, and warm worker pool singletons.
+# Global Houdini live-GUI connection and session routing singletons.
 _houdini_connection: HoudiniConnection = None
 _job_status_connection: HoudiniConnection = None
 _session_registry: SessionRegistry = SessionRegistry()
 _selected_session: Optional[Dict[str, Any]] = None
-_worker_pool: Optional[HythonWorkerPool] = None
-
-
-def _get_worker_pool() -> HythonWorkerPool:
-    global _worker_pool
-    if _worker_pool is None:
-        _worker_pool = HythonWorkerPool(registry=_session_registry)
-    return _worker_pool
 
 
 def _reset_connections() -> None:
@@ -604,22 +595,49 @@ def _reset_connections() -> None:
 
 
 def _active_target() -> tuple[str, int, int]:
+    global _selected_session
     if _selected_session is not None:
-        host = str(_selected_session.get("host") or "localhost")
-        port = int(_selected_session.get("port") or 9877)
-        status_port = int(_selected_session.get("status_port") or (port + 1))
-        return host, port, status_port
-    if os.getenv("HOUDINILENS_PORT"):
-        port = int(os.getenv("HOUDINILENS_PORT", "9877"))
-        return os.getenv("HOUDINILENS_HOST", "localhost"), port, port + 1
+        pid = int(_selected_session.get("pid") or 0)
+        if pid > 0 and not pid_is_alive(pid):
+            logger.info(
+                "Pinned Houdini GUI session %s (pid=%s) exited; falling back to auto-latch.",
+                _selected_session.get("session_id"),
+                pid,
+            )
+            _selected_session = None
+            _reset_connections()
+        else:
+            host = str(_selected_session.get("host") or "localhost")
+            port = int(_selected_session.get("port") or 9877)
+            status_port = int(_selected_session.get("status_port") or (port + 1))
+            return host, port, status_port
+
+    env_port_raw = os.getenv("HOUDINILENS_PORT")
+    env_host = os.getenv("HOUDINILENS_HOST", "localhost")
+    strict_port = os.getenv("HOUDINILENS_STRICT_PORT", "").strip().lower() in {"1", "true", "yes"}
+    if strict_port and env_port_raw:
+        port = int(env_port_raw)
+        return env_host, port, port + 1
+
     try:
-        resolved = _session_registry.resolve_session(default_host="localhost", default_port=9877)
-        host = str(resolved.get("host") or "localhost")
-        port = int(resolved.get("port") or 9877)
-        status_port = int(resolved.get("status_port") or (port + 1))
-        return host, port, status_port
-    except Exception:
-        return "localhost", 9877, 9878
+        sessions = _session_registry.list_sessions(prune_dead=True, probe_live=True)
+        reachable = [s for s in sessions if s.get("reachable") is not False]
+        if reachable:
+            chosen = None
+            if env_port_raw:
+                preferred_port = int(env_port_raw)
+                chosen = next((s for s in reachable if int(s.get("port") or 0) == preferred_port), None)
+            if chosen is None:
+                chosen = reachable[0]
+            host = str(chosen.get("host") or env_host)
+            port = int(chosen.get("port") or 9877)
+            status_port = int(chosen.get("status_port") or (port + 1))
+            return host, port, status_port
+    except Exception as exc:
+        logger.debug("SessionRegistry lookup failed during _active_target(): %s", exc)
+
+    port = int(env_port_raw) if env_port_raw else 9877
+    return env_host, port, port + 1
 
 
 def get_houdini_connection() -> HoudiniConnection:
@@ -636,7 +654,10 @@ def get_houdini_connection() -> HoudiniConnection:
     if not _houdini_connection.connect():
         target_port = _houdini_connection.port
         _houdini_connection = None
-        raise ConnectionError(f"Could not connect to Houdini on {host}:{target_port}. Is the plugin running?")
+        raise ConnectionError(
+            f"Could not connect to a live SideFX Houdini GUI session on {host}:{target_port}. "
+            "Open SideFX Houdini with HoudiniLens active (headless hython sessions are disabled in v3.2+)."
+        )
 
     return _houdini_connection
 
@@ -664,7 +685,7 @@ def get_job_status_connection() -> HoudiniConnection:
 
 # Toolset Registry (UE 5.9 MCP pattern: categorized discovery + access hints).
 TOOLSET_DESCRIPTIONS: Dict[str, str] = {
-    "session": "Session capabilities, hardware profile, multi-session routing, and warm hython worker pool.",
+    "session": "Session capabilities, hardware profile, and live Houdini GUI session discovery/routing.",
     "inspect": "Token-efficient tiered inspection, dependency tracing, scene audits, and local docs search.",
     "graph": "Transactional graph patch kernel v2, legacy node edits, layout, flags, and undoable recovery.",
     "coedit": "Live human-agent event tracking, graph diffing, undo-fused merging, and subgraph fork/benchmark.",
@@ -740,12 +761,13 @@ _ENABLE_OPUS = bool(
 mcp = FastMCP(
     "HoudiniLens",
     instructions=(
-        "HoudiniLens v2.0 Dual-Engine MCP for SideFX Houdini. "
-        "Read get_session_capabilities and get_hardware_profile first, then inspect_network(detail='summary'|'standard', output_format='compact_text') "
+        "HoudiniLens v3.2.0 Live-GUI-Only MCP for SideFX Houdini. "
+        "Always latch onto the artist's running interactive SideFX Houdini GUI session — never spawn headless hython daemons. "
+        "Read get_session_capabilities, list_sessions, and get_hardware_profile first, then inspect_network(detail='summary'|'standard', output_format='compact_text') "
         "or trace_dependencies before editing. Discover node types/docs with list_node_types, get_node_type_schema, and search_houdini_docs. "
         "Use apply_graph_patch (supports nested subnets, expressions, ramps, multiparms, named ports, delete, colors, boxes, notes) "
         "with expected_revision and idempotency_key. Use author_node_code for VEX/OpenCL/Python/APEX. "
-        "Offload heavy sweeps and clean-room tests to sweep_variants / run_in_worker on warm hython workers. "
+        "Use sweep_variants to run sequential in-process parameter sweeps on the live GUI (parameters are restored afterwards; hip_file reloads are refused). "
         "Queue validate_node or render_solaris_preview(engine='auto') for async verification; compare_renders and render_contact_sheet "
         "reduce vision tokens. Prefer typed tools over execute_houdini_code."
     ),
@@ -775,15 +797,11 @@ if hasattr(mcp, "_setup_handlers"):
 @asynccontextmanager
 async def server_lifespan(app: FastMCP):
     """Startup/shutdown logic. Called automatically by fastmcp."""
-    logger.info("HoudiniLens v2.0 MCP bridge starting up (stdio, mode=%s).", _TOOL_MODE)
+    logger.info("HoudiniLens v3.2.0 MCP bridge starting up (stdio, mode=%s, live_gui_only).", _TOOL_MODE)
     yield {}
     logger.info("HoudiniLens MCP bridge shutting down.")
     _reset_connections()
-    global _worker_pool
-    if _worker_pool is not None:
-        _worker_pool.shutdown()
-        _worker_pool = None
-    logger.info("Connection to Houdini and worker pool closed.")
+    logger.info("Connection to Houdini closed.")
 
 
 mcp.lifespan = server_lifespan
@@ -809,7 +827,10 @@ def _send_houdini(
             str(e),
             origin="mcp.bridge.connection",
             retryable=True,
-            suggestion="Start HoudiniLens in Houdini and confirm HOUDINILENS_PORT matches the plugin port.",
+            suggestion=(
+                "Open SideFX Houdini GUI with HoudiniLens running, or run list_sessions(probe_live=True) "
+                "and select_session(hip_file=...) to latch onto the active window."
+            ),
         )
     except Exception as e:
         logger.error(f"Unexpected error forwarding {cmd_type}: {str(e)}", exc_info=True)
@@ -1676,12 +1697,12 @@ def get_opus_job_result(batch_job_id: str) -> dict:
 
 
 # -------------------------------------------------------------------
-# HoudiniLens v2.0 Tools: Hardware, Sessions & Warm Worker Pool
+# HoudiniLens v3.2 Tools: Hardware, Live-GUI Sessions & In-Process Sweeps
 # -------------------------------------------------------------------
 
 @mcp.tool()
 def get_hardware_profile(ctx: Context, refresh: bool = False) -> dict:
-    """Detect host CPU, RAM, GPUs, Houdini binaries, and recommended worker/Karma XPU budgets."""
+    """Detect host CPU, RAM, GPUs, Houdini binaries, and recommended background render/Karma XPU budgets."""
     try:
         profile = detect_hardware_profile(refresh=refresh)
         return success(profile)
@@ -1696,7 +1717,7 @@ def list_sessions(
     probe_live: bool = False,
     kind: str = None,
 ) -> dict:
-    """List registered Houdini GUI and headless hython sessions ordered by priority."""
+    """List active interactive Houdini GUI sessions ordered by liveness, reachability, and activity."""
     try:
         sessions = _session_registry.list_sessions(
             prune_dead=prune_dead, probe_live=probe_live, kind=kind
@@ -1713,64 +1734,34 @@ def list_sessions(
 
 
 @mcp.tool()
-def select_session(ctx: Context, session_id: str = None) -> dict:
-    """Route subsequent MCP calls to a specific live Houdini session (or reset to default if omitted)."""
+def select_session(
+    ctx: Context,
+    session_id: str = None,
+    hip_file: str = None,
+) -> dict:
+    """Pin subsequent MCP calls to a live Houdini GUI session by session_id or open hip_file (omit both to auto-latch)."""
     global _selected_session
     try:
-        if not session_id:
+        if not session_id and not hip_file:
             _selected_session = None
             _reset_connections()
             host, port, status_port = _active_target()
-            return success({"mode": "default_auto", "host": host, "port": port, "status_port": status_port})
-        resolved = _session_registry.resolve_session(session_id=session_id)
+            return success({
+                "mode": "auto_latch_gui",
+                "host": host,
+                "port": port,
+                "status_port": status_port,
+            })
+        resolved = _session_registry.resolve_session(
+            session_id=session_id,
+            hip_file=hip_file,
+            probe_live=True,
+        )
         _selected_session = resolved
         _reset_connections()
         return success({"mode": "pinned", "session": resolved})
     except Exception as exc:
         return failure("session_select_failed", str(exc), origin="mcp.sessions")
-
-
-@mcp.tool()
-def manage_worker_pool(
-    ctx: Context,
-    action: str = "status",
-    target_count: int = None,
-) -> dict:
-    """Inspect, scale, or shut down the warm background hython worker pool."""
-    act = str(action or "status").strip().lower()
-    pool = _get_worker_pool()
-    try:
-        if act == "status":
-            return success(pool.status())
-        if act == "scale":
-            if target_count is None:
-                return failure("invalid_argument", "target_count is required when action='scale'.", origin="mcp.workers")
-            return success(pool.scale(target_count))
-        if act == "shutdown":
-            pool.shutdown()
-            return success(pool.status())
-        return failure(
-            "invalid_argument",
-            f"Unsupported action '{action}'. Use status, scale, or shutdown.",
-            origin="mcp.workers",
-        )
-    except Exception as exc:
-        return failure("worker_pool_error", str(exc), origin="mcp.workers")
-
-
-@mcp.tool()
-def run_in_worker(
-    ctx: Context,
-    command: str,
-    parameters: Dict[str, Any] = None,
-    timeout_s: float = 120.0,
-) -> dict:
-    """Execute one HoudiniLens command on an idle warm hython worker (offloading the GUI)."""
-    try:
-        pool = _get_worker_pool()
-        return pool.execute_task(command, parameters or {}, timeout=float(timeout_s))
-    except Exception as exc:
-        return failure("worker_task_failed", str(exc), origin="mcp.workers")
 
 
 @mcp.tool()
@@ -1785,15 +1776,223 @@ def sweep_variants(
     tile_width: int = 320,
     tile_height: int = 320,
 ) -> Any:
-    """Run parameter/seed variants concurrently across warm hython workers with optional contact sheet."""
+    """Run parameter/seed variants sequentially in-process on the latched live Houdini GUI session (restoring parameters afterwards)."""
+    _ = max_concurrency  # Retained for caller compatibility; live GUI sweeps always run at concurrency=1.
     try:
-        pool = _get_worker_pool()
-        sweep_res = pool.sweep_variants(
-            base_setup or {},
-            variants,
-            max_concurrency=max_concurrency,
-            timeout=float(timeout_s),
-        )
+        if not isinstance(variants, list) or not variants:
+            return failure("invalid_argument", "variants must be a non-empty list.", origin="mcp.sweep_variants")
+        setup = dict(base_setup or {})
+        if setup.get("hip_file") or any(isinstance(v, dict) and v.get("hip_file") for v in variants):
+            return failure(
+                "hip_reload_disallowed_in_live_gui",
+                "sweep_variants runs in-process on the live Houdini GUI session and refuses hip_file reloads to protect open work.",
+                origin="mcp.sweep_variants",
+                suggestion="Remove 'hip_file' from base_setup/variants; open the target HIP file in Houdini GUI first.",
+            )
+
+        t0 = time.perf_counter()
+        timeout = float(timeout_s)
+        touched_parms: Dict[str, set[str]] = {}
+        for variant in variants:
+            if not isinstance(variant, dict):
+                continue
+            target_node = variant.get("target_node") or setup.get("target_node")
+            parm_edits = variant.get("parameters")
+            if target_node and isinstance(parm_edits, dict) and parm_edits:
+                touched_parms.setdefault(str(target_node), set()).update(str(k) for k in parm_edits.keys())
+
+        # Pre-snapshot touched node parameters before applying any variant.
+        pre_snapshots: Dict[str, Dict[str, Any]] = {}
+        if touched_parms:
+            touched_nodes = list(touched_parms.keys())
+            for chunk_start in range(0, len(touched_nodes), 50):
+                chunk = touched_nodes[chunk_start:chunk_start + 50]
+                snap_resp = _send_houdini(
+                    "inspect_nodes",
+                    {"paths": chunk, "detail": "full", "evaluate": True},
+                    timeout=timeout,
+                )
+                if snap_resp.get("status") == "success":
+                    for rec in (snap_resp.get("result") or {}).get("nodes") or []:
+                        if not isinstance(rec, dict) or rec.get("found") is False:
+                            continue
+                        npath = rec.get("path")
+                        if not npath or npath not in touched_parms:
+                            continue
+                        parms_obj = rec.get("parameters")
+                        if isinstance(parms_obj, dict):
+                            node_snap = pre_snapshots.setdefault(npath, {})
+                            for pname in touched_parms[npath]:
+                                if pname in parms_obj:
+                                    entry = parms_obj[pname]
+                                    node_snap[pname] = entry.get("value") if isinstance(entry, dict) else entry
+                else:
+                    for npath in chunk:
+                        info_resp = _send_houdini("get_node_info", {"path": npath}, timeout=timeout)
+                        if info_resp.get("status") != "success":
+                            continue
+                        parms_list = (info_resp.get("result") or {}).get("parameters")
+                        if isinstance(parms_list, list):
+                            node_snap = pre_snapshots.setdefault(npath, {})
+                            for pitem in parms_list:
+                                if isinstance(pitem, dict) and pitem.get("name") in touched_parms[npath]:
+                                    node_snap[pitem["name"]] = pitem.get("value")
+
+        restore_values: Dict[str, Dict[str, Any]] = {}
+        results: List[Dict[str, Any]] = []
+        restore_errors: List[Dict[str, Any]] = []
+        restored_count = 0
+
+        try:
+            for index, variant in enumerate(variants):
+                if not isinstance(variant, dict):
+                    results.append({
+                        "index": index,
+                        "label": f"variant_{index:02d}",
+                        "verdict": "error",
+                        "error": {"code": "invalid_argument", "message": "Each variant must be a dict."},
+                    })
+                    continue
+                label = str(variant.get("label") or f"variant_{index:02d}")
+                vt0 = time.perf_counter()
+                target_node = variant.get("target_node") or setup.get("target_node")
+                expectations = variant.get("expectations", setup.get("expectations"))
+                include_geo = bool(setup.get("include_geometry_summary", True))
+                result_entry: Dict[str, Any] = {
+                    "index": index,
+                    "label": label,
+                    "parameters": variant.get("parameters") or {},
+                    "verdict": "pass",
+                    "validation": None,
+                    "geometry_summary": None,
+                    "preview": None,
+                    "error": None,
+                }
+
+                ops = variant.get("operations") or setup.get("operations_template")
+                scope_path = variant.get("scope_path") or setup.get("scope_path")
+                if ops and scope_path:
+                    rev_resp = _send_houdini("get_graph_revision", {"path": scope_path}, timeout=timeout)
+                    rev = (rev_resp.get("result") or {}).get("revision") if rev_resp.get("status") == "success" else None
+                    patch_resp = _send_houdini(
+                        "apply_graph_patch",
+                        {
+                            "scope_path": scope_path,
+                            "operations": ops,
+                            "expected_revision": rev,
+                            "idempotency_key": f"sweep-{uuid.uuid4().hex[:12]}-{index}",
+                        },
+                        timeout=timeout,
+                    )
+                    if patch_resp.get("status") == "error":
+                        result_entry["verdict"] = "fail"
+                        result_entry["error"] = patch_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        results.append(result_entry)
+                        continue
+
+                parm_edits = variant.get("parameters")
+                if parm_edits and target_node:
+                    node_key = str(target_node)
+                    # Record pre-edit values before mutating so finally can restore exact initial state.
+                    node_restore = restore_values.setdefault(node_key, {})
+                    node_pre = pre_snapshots.get(node_key) or {}
+                    for pname in parm_edits.keys():
+                        if pname not in node_restore and pname in node_pre:
+                            node_restore[pname] = node_pre[pname]
+                    edit_resp = _send_houdini(
+                        "set_parameters",
+                        {"path": node_key, "parameters": parm_edits},
+                        timeout=timeout,
+                    )
+                    if edit_resp.get("status") == "error":
+                        result_entry["verdict"] = "fail"
+                        result_entry["error"] = edit_resp.get("error")
+                        result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                        results.append(result_entry)
+                        continue
+                    for ch_item in (edit_resp.get("result") or {}).get("changed") or []:
+                        if isinstance(ch_item, dict):
+                            cname = ch_item.get("name")
+                            if cname and cname not in node_restore and ch_item.get("old") is not None:
+                                node_restore[cname] = ch_item["old"]
+
+                if target_node:
+                    val_resp = _send_houdini(
+                        "validate_node",
+                        {
+                            "path": target_node,
+                            "expectations": expectations or {"no_errors": True, "require_geometry": True},
+                            "force_cook": True,
+                        },
+                        timeout=timeout,
+                    )
+                    if val_resp.get("status") == "error":
+                        result_entry["verdict"] = "fail"
+                        result_entry["error"] = val_resp.get("error")
+                    else:
+                        val_data = val_resp.get("result") or {}
+                        result_entry["validation"] = val_data
+                        result_entry["verdict"] = val_data.get("verdict") or (
+                            "pass" if val_data.get("passed") is True else (
+                                "fail" if val_data.get("passed") is False else "inconclusive"
+                            )
+                        )
+                        if include_geo and val_data.get("geometry"):
+                            geo = val_data["geometry"]
+                            result_entry["geometry_summary"] = {
+                                "topology": geo.get("topology"),
+                                "bounds": geo.get("bounds"),
+                            }
+
+                capture_cmd = variant.get("capture_command") or setup.get("capture_command")
+                if capture_cmd:
+                    cap_params = dict(setup.get("capture_params") or {})
+                    cap_params.update(variant.get("capture_params") or {})
+                    cap_resp = _send_houdini(capture_cmd, cap_params, timeout=timeout)
+                    if cap_resp.get("status") == "success":
+                        result_entry["preview"] = cap_resp.get("result")
+                    else:
+                        result_entry["preview_error"] = cap_resp.get("error")
+
+                result_entry["elapsed_ms"] = round((time.perf_counter() - vt0) * 1000.0, 2)
+                results.append(result_entry)
+        finally:
+            for node_path, saved_parms in restore_values.items():
+                if not saved_parms:
+                    continue
+                restore_resp = _send_houdini(
+                    "set_parameters",
+                    {"path": node_path, "parameters": saved_parms},
+                    timeout=timeout,
+                )
+                if restore_resp.get("status") == "success":
+                    restored_count += len(saved_parms)
+                else:
+                    restore_errors.append({
+                        "path": node_path,
+                        "parameters": list(saved_parms.keys()),
+                        "error": restore_resp.get("error"),
+                    })
+
+        counts = {
+            "pass": sum(1 for r in results if r.get("verdict") == "pass"),
+            "fail": sum(1 for r in results if r.get("verdict") == "fail"),
+            "inconclusive": sum(1 for r in results if r.get("verdict") == "inconclusive"),
+            "error": sum(1 for r in results if r.get("verdict") == "error"),
+        }
+        sweep_res: Dict[str, Any] = {
+            "variant_count": len(results),
+            "concurrency_used": 1,
+            "execution_mode": "live_gui_in_process",
+            "restored_parameters": restored_count,
+            "total_elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "summary": counts,
+            "variants": results,
+        }
+        if restore_errors:
+            sweep_res["restore_errors"] = restore_errors
+
         if build_contact_sheet:
             entries = []
             for item in sweep_res.get("variants") or []:
@@ -1825,7 +2024,7 @@ def sweep_variants(
                 }))
         return success(sweep_res)
     except Exception as exc:
-        return failure("sweep_failed", str(exc), origin="mcp.workers.sweep")
+        return failure("sweep_failed", str(exc), origin="mcp.sweep_variants")
 
 
 # -------------------------------------------------------------------
@@ -2016,10 +2215,8 @@ def update_hda_definition(
 
 
 @mcp.tool()
-def verify_hda_portability(ctx: Context, path: str, use_worker: bool = False) -> dict:
-    """Audit an HDA for external path leaks, missing files, lock state, and cook errors."""
-    if use_worker:
-        return _get_worker_pool().execute_task("audit_hda_portability", {"path": path}, timeout=60.0)
+def verify_hda_portability(ctx: Context, path: str) -> dict:
+    """Audit an HDA on the live Houdini GUI session for external path leaks, missing files, lock state, and cook errors."""
     return _send_houdini("audit_hda_portability", {"path": path})
 
 
@@ -2142,9 +2339,14 @@ def manage_scene(
     filepath: str = None,
     ignore_unsaved: bool = False,
     output_subdir: str = None,
+    force_reload: bool = False,
 ) -> dict:
-    """Inspect HIP info, save, save incremental _v### versions, load safely, or allocate versioned output dirs."""
-    payload: Dict[str, Any] = {"action": action, "ignore_unsaved": ignore_unsaved}
+    """Inspect HIP info, save, save incremental _v### versions, load safely (latches without clobbering if already open), or allocate versioned output dirs."""
+    payload: Dict[str, Any] = {
+        "action": action,
+        "ignore_unsaved": ignore_unsaved,
+        "force_reload": force_reload,
+    }
     if filepath is not None:
         payload["filepath"] = filepath
     if output_subdir is not None:
@@ -3151,15 +3353,15 @@ def prompt_solaris_lookdev(lop_path: str, look_goal: str) -> str:
     )
 
 
-@mcp.prompt(name="hda_release", description="Package, expose parameters, version, and clean-room verify an HDA.")
+@mcp.prompt(name="hda_release", description="Package, expose parameters, version, and verify an HDA.")
 def prompt_hda_release(subnet_path: str, type_name: str, library_path: str) -> str:
     return (
         f"Release HDA `{type_name}` from `{subnet_path}` to `{library_path}`:\n"
         "1. Run `audit_scene(scope_path=subnet_path)` and `trace_dependencies(subnet_path)`.\n"
         "2. Call `create_hda_from_subnet` with the versioned `type_name` and new `.hda` path.\n"
         "3. Promote artist controls with `configure_hda_interface(..., bind_children=True)`.\n"
-        "4. Run `verify_hda_portability(..., use_worker=True)` in a clean headless worker.\n"
-        "5. Run `sweep_variants` with `build_contact_sheet=True` across boundary seeds."
+        "4. Run `verify_hda_portability(path=...)` on the live Houdini GUI session.\n"
+        "5. Run `sweep_variants` with `build_contact_sheet=True` across boundary seeds (in-process, parameters restored afterwards)."
     )
 
 
@@ -3205,8 +3407,6 @@ _TOOLSET_ASSIGNMENTS: List[tuple[str, str, str, bool, bool]] = [
     ("get_hardware_profile", "session", "read", False, True),
     ("list_sessions", "session", "read", False, True),
     ("select_session", "session", "write", False, True),
-    ("manage_worker_pool", "session", "execute", False, False),
-    ("run_in_worker", "session", "execute", False, False),
     ("sweep_variants", "session", "execute", False, False),
     ("get_scene_info", "inspect", "read", False, True),
     ("get_current_context", "inspect", "read", False, True),
@@ -3417,8 +3617,8 @@ def build_http_asgi_app():
         return JSONResponse({
             "status": "ok",
             "name": "HoudiniLens",
-            "version": "3.1.0",
-            "protocol_version": 5,
+            "version": "3.2.0",
+            "protocol_version": 6,
             "tool_mode": _TOOL_MODE,
             "exposed_tool_count": len(mcp._tool_manager.list_tools()),
         })
@@ -3446,7 +3646,7 @@ def build_http_asgi_app():
                 result = {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "HoudiniLens", "version": "3.1.0"},
+                    "serverInfo": {"name": "HoudiniLens", "version": "3.2.0"},
                 }
             elif method == "ping":
                 result = {}
@@ -3507,7 +3707,7 @@ def build_http_asgi_app():
 def main(argv: Optional[List[str]] = None):
     """Run the MCP server on stdio, SSE, or native Streamable HTTP."""
     import argparse
-    parser = argparse.ArgumentParser(description="HoudiniLens v3.0 MCP bridge")
+    parser = argparse.ArgumentParser(description="HoudiniLens v3.2.0 Live-GUI MCP bridge")
     parser.add_argument("--transport", default=os.getenv("HOUDINILENS_TRANSPORT", "stdio"), choices=["stdio", "sse", "streamable-http"])
     parser.add_argument("--http-host", default=os.getenv("HOUDINILENS_HTTP_HOST", "127.0.0.1"))
     parser.add_argument("--http-port", type=int, default=int(os.getenv("HOUDINILENS_HTTP_PORT", "8765")))
@@ -3516,7 +3716,7 @@ def main(argv: Optional[List[str]] = None):
     if not _ENABLE_OPUS:
         logger.info("OPUS tools disabled (set HOUDINILENS_ENABLE_OPUS=1 or configure RapidAPI in urls.env to enable).")
     logger.info(
-        "HoudiniLens v3.0 starting (transport=%s, tool_mode=%s, %d tools exposed).",
+        "HoudiniLens v3.2.0 starting (transport=%s, tool_mode=%s, %d tools exposed, live_gui_only).",
         args.transport,
         _TOOL_MODE,
         len(mcp._tool_manager.list_tools()),

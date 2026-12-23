@@ -1,50 +1,55 @@
-# HoudiniLens v3.1.0 — Agent Operating Playbook
+# HoudiniLens v3.2.0 — Agent Operating Playbook
 
-This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.1.0** (protocol version **5**) safely and efficiently. Keep all workflows grounded in the live Houdini/Solaris session as the single source of truth.
+This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.2.0** (protocol version **6**) safely and efficiently. Keep all workflows grounded exclusively in the **artist's running interactive SideFX Houdini GUI session** — headless `hython` daemons are removed in v3.2.0 to prevent split-brain `.hip` file conflicts.
 
 ---
 
-## 1. One-Time Upgrade (`v3.0` -> `v3.1.0`) & Connection Setup
+## 1. One-Time Upgrade (`v3.0/v3.1` -> `v3.2.0`) & Live-GUI Connection Setup
 
-### 1.1 Pull and sync the environment
-Inside your local `HoudiniLens` checkout:
-
+### 1.1 Stop any legacy headless `hython` daemon, pull, and sync
 ```bash
+# Stop any lingering v3.0/v3.1 headless HoudiniLens process (never restart it)
+pkill -f "houdinilens_workers.py" || true
+
+cd /path/to/HoudiniLens
 git pull origin main
 uv sync
+uv run houdinilens sessions --prune
 uv run houdinilens doctor --json
 uv run houdinilens-cv-worker --self-test
-# Optional (recommended for 20M+ face districts): install Intel Embree bindings into Houdini's hython Python
-hython -m pip install embreex
 ```
 
 Confirm:
-- `houdinilens_version` is `"3.1.0"`.
+- `houdinilens_version` is `"3.2.0"`.
 - `mcp_package_installed` is `true`.
-- Inspect `hardware.houdini_binaries` (`hfs`, `hython`, `husk`, `hoiiotool`) and `hardware.budget_gui_active` / `hardware.budget_headless_only` (`recommended_hython_workers`, `recommended_threads_per_worker`, `recommended_karma_engine`).
+- Inspect `hardware.houdini_binaries` (`hfs`, `hython`, `husk`, `hoiiotool`) and `hardware.budget_gui_active` (`recommended_bg_render_threads`, `recommended_karma_engine`).
 
-### 1.2 Restart or hot-reload the warm Houdini server (do NOT spawn cold `hython -c`)
-- **Live Houdini GUI (already open on v2.0/v3.0):** Run `start_houdinilens_in_houdini.py` via the HoudiniLens shelf tool to hot-reload `v3.1.0` in-place. Existing `_protected_manifests`, `_live_events`, `_live_event_cursor`, idempotency ledgers, and completed job snapshots are preserved across reload.
-- **Persistent headless primary (no GUI open):** Stop any old v3.0 daemon and launch one persistent Qt-free v3.1.0 server:
+### 1.2 Install GUI autostart and hot-reload inside the artist's open Houdini window
+- **Autostart package (enabled by default in v3.2.0):**
   ```bash
-  hython /path/to/HoudiniLens/houdinilens_workers.py --port 9877 --kind headless_primary
+  uv run houdinilens install-package --houdini-version 22.0
   ```
+- **Already-open Houdini GUI window:** Run `start_houdinilens_in_houdini.py` via the HoudiniLens shelf tool to hot-reload `v3.2.0` in-place. Existing `_protected_manifests`, `_live_events`, `_live_event_cursor`, idempotency ledgers, and completed job snapshots are preserved across reload.
+- **Multiple GUI windows:** Each window auto-steps its listening port pair (`9877`, `9879`, ...) and updates `~/.houdinilens/sessions` whenever a `.hip` file is opened or saved.
 - **Verify live handshake:** Call `get_session_capabilities()` and assert:
-  - `extension_version == [3, 1, 0]`
-  - `protocol_version == 5`
+  - `extension_version == [3, 2, 0]`
+  - `protocol_version == 6`
+  - `session_kind == "gui"`
+  - `execution_mode == "live_gui_only"`
+  - `headless_supported == false`
 
-### 1.3 Choose MCP transport & tool mode
-- **`stdio` (`compact` recommended — 27 core tools + on-demand discovery across all 110 non-OPUS tools):**
+### 1.3 Regenerate MCP config (auto-latching enabled)
+- **`stdio` (`compact` recommended — 27 core tools + on-demand discovery across all 108 non-OPUS / 114 total tools):**
   ```bash
   uv run houdinilens generate-config --client claude-code --tool-mode compact
   ```
-  *(Supported clients: `claude-code`, `claude-desktop`, `cursor`, `codex`, `vscode`, `gemini`, `antigravity`. Supported tool modes: `full`, `compact`, `tool_search`.)*
+  Default port `9877` is intentionally omitted so `houdini_mcp_server.py` auto-latches to the live GUI window recorded in `~/.houdinilens/sessions`. Use `select_session(hip_file="...")` if multiple Houdini GUI windows are open.
 - **Native Streamable HTTP + SSE (`POST /mcp`, `GET /events`, `GET /health`):**
   ```bash
   uv run python houdini_mcp_server.py --transport streamable-http --http-host 127.0.0.1 --http-port 8765
   uv run houdinilens generate-config --client cursor --transport streamable-http --http-port 8765
   ```
-- **Never fall back to cold `hython -c`:** If your host harness needs a reload to pick up a new MCP config, dispatch framed RPC directly to the warm `9877` server via `houdinilens_workers.send_framed_rpc`.
+- **Never run headless `hython` daemons against `.hip` files:** `houdinilens_workers.py` refuses CLI execution (exit code `2`), and `HoudiniMCPServer.start()` refuses non-UI sessions. Save edits directly in the live GUI via `manage_scene(action="save" | "save_incremental")`.
 
 ---
 
@@ -158,7 +163,8 @@ Follow this exact sequence instead of comparing disconnected 2D image folders:
   - Use canonical fields: `node_type` on `create`, `input_index`/`output_index` on `connect`, `values` on `set_parameters`.
   - Use `allow_nested=true` for edits inside subnets. Reserve `execute_houdini_code` strictly as a last resort.
 - **Parallel branch exploration:** Call `fork_and_benchmark_subgraph(scope_path, branches=[...], expectations=...)` to test competing architectures inside isolated temporary subnets without touching the live scope revision, then commit the winner atomically with `merge_subgraph_delta(scope_path, delta, expected_revision=..., undo_label=...)`.
-- **Warm worker pool sweeps:** Scale via `manage_worker_pool(action="scale", target_count=...)` using `get_hardware_profile()`. Each variant in `sweep_variants` now pins one worker handle for its entire `load -> patch -> set_parameters -> validate -> capture` lifecycle so concurrent variants never cross-contaminate state. Dial back to `1–2` workers on heavy multi-GB VDB/sim caches.
+- **In-process live-GUI sweeps:** Call `sweep_variants` to evaluate parameter/seed variants sequentially inside the latched Houdini GUI (`concurrency_used: 1`, `execution_mode: "live_gui_in_process"`). Touched parameters are snapshotted and restored in `finally:`, and `hip_file` reloads are rejected (`hip_reload_disallowed_in_live_gui`) so open GUI work is never clobbered.
+- **Safe scene load & save:** `manage_scene(action="load", filepath=...)` latches without reloading if the requested `.hip` is already open in the GUI (`force_reload=True` overrides). Save through the live GUI using `manage_scene(action="save" | "save_incremental")`.
 
 ---
 
@@ -175,7 +181,7 @@ Follow this exact sequence instead of comparing disconnected 2D image folders:
 
 ## 7. Quick Reference: Toolsets, Resources, Prompts & Skills
 
-- **19 Toolsets (115 total tools; 27 exposed in `compact` mode; discover hidden tools via `list_toolsets` -> `describe_tools` -> `call_toolset_tool`):**
+- **19 Toolsets (114 total tools / 108 non-OPUS; 27 exposed in `compact` mode; discover hidden tools via `list_toolsets` -> `describe_tools` -> `call_toolset_tool`):**
   `apex`, `code`, `coedit`, `copernicus`, `escape`, `graph`, `hda`, `inspect`, `jobs`, `metrology`, `opus`, `recipes`, `scene_ui`, `session`, `solaris`, `temporal`, `tops`, `validation`, `vision`.
 - **9 MCP Resources:**
   - `houdini://session/capabilities`
