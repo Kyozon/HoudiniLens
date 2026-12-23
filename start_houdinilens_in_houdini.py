@@ -19,7 +19,8 @@ PORT = int(os.getenv("HOUDINILENS_PORT", "9877"))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-old_server = getattr(hou.session, "houdinimcp_server", None)
+old_mod = sys.modules.get("HoudiniLens")
+old_server = getattr(hou.session, "houdinimcp_server", None) or getattr(old_mod, "_ACTIVE_SERVER", None)
 if old_server and (
     getattr(old_server, "active_job_id", None)
     or any(
@@ -51,6 +52,7 @@ try:
     replacement.start()
     if not replacement.running:
         raise RuntimeError("The replacement HoudiniLens server could not start.")
+    HoudiniLens._ACTIVE_SERVER = replacement
     hou.session.houdinimcp_server = replacement
     os.environ["HOUDINILENS_PORT"] = str(replacement.port)
 except Exception:
@@ -60,6 +62,8 @@ except Exception:
         if name == "HoudiniLens" or name.startswith("HoudiniLens."):
             del sys.modules[name]
     sys.modules.update(old_modules)
+    if old_mod is not None:
+        old_mod._ACTIVE_SERVER = old_server
     hou.session.houdinimcp_server = old_server
     if old_server and not old_server.running:
         old_server.start()

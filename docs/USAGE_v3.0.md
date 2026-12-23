@@ -1,26 +1,30 @@
-# HoudiniLens v3.2.0 Usage Guide
+# HoudiniLens v3.2.1 Usage Guide
 
-## Transports & Client Setup
+## Transports & Client Setup (Zero-Touch Standalone Server)
 
 ```bash
-# 1. Install zero-clobber Houdini GUI autostart package (--autostart defaults to true in v3.2.0)
-houdinilens install-package --houdini-version 22.0
+# 1. Recommended: start the standalone auto-latching server
+#    Automatically installs uiready.py autostart packages into all Houdini (>= 19.5) pref dirs
+#    and passively latches/re-latches onto any live interactive Houdini GUI window.
+uv run houdinilens serve
+#    Endpoints: http://127.0.0.1:8765/mcp  |  /events (SSE)  |  /health (live latch status)
 
-# 2. Default stdio MCP (compact mode keeps 27 core tools exposed; discover all 108 non-OPUS / 114 total tools via list_toolsets / describe_tools / call_toolset_tool)
-# Default port 9877 is omitted from env so the bridge auto-latches via ~/.houdinilens/sessions.
+# 2. Point your MCP client at the standalone HTTP endpoint
+houdinilens generate-config --client claude-code --transport streamable-http --http-port 8765
+
+# 3. Optional manual package install without launching the server
+houdinilens install-package --houdini-version auto
+
+# 4. Optional stdio MCP (auto-latches via ~/.houdinilens/sessions; default port 9877 omitted from env)
 houdinilens generate-config --client claude-code --tool-mode compact
 
-# 3. Streamable HTTP MCP endpoint (http://127.0.0.1:8765/mcp, /events SSE, /health)
-uv run python houdini_mcp_server.py --transport streamable-http --http-host 127.0.0.1 --http-port 8765
-houdinilens generate-config --client cursor --transport streamable-http --http-port 8765
-
-# 4. Pluggable external CV worker self-test
+# 5. Pluggable external CV worker self-test
 uv run houdinilens-cv-worker --self-test
 ```
 
 ## Live-GUI Latching & Authority Defaults
 
-- **Single live source of truth:** HoudiniLens v3.2.0 (protocol `6`) connects strictly to an interactive SideFX Houdini GUI session (`hou.isUIAvailable()`). Headless `hython` daemons, `manage_worker_pool`, and `run_in_worker` are removed. Multiple Houdini GUI windows auto-step ports (`9877`, `9879`, ...) and are routable via `list_sessions(probe_live=True)` and `select_session(hip_file="...")`.
+- **Single live source of truth (zero UI takeover):** HoudiniLens v3.2.1 (protocol `6`) connects passively to an interactive SideFX Houdini GUI session started with the `uiready.py` autostart package (`hou.isUIAvailable()`). Agents must **never** control the user's desktop, mouse, keyboard, or Houdini Python Shell. Headless `hython` daemons, `manage_worker_pool`, and `run_in_worker` are removed. Multiple Houdini GUI windows auto-step ports (`9877`, `9879`, ...) and are routable via `list_sessions(probe_live=True)` and `select_session(hip_file="...")`.
 - **Non-clobbering scene load & save:** `manage_scene(action="load", filepath=...)` latches without reloading if the `.hip` is already open in the GUI (`force_reload=True` overrides). Save through the live GUI with `manage_scene(action="save")` or `"save_incremental"`.
 - **In-process parameter sweeps:** `sweep_variants` runs sequentially inside the latched GUI (`concurrency_used: 1`, `execution_mode: "live_gui_in_process"`), blocks `hip_file` reloads, and restores touched node parameters in `finally:`.
 - **Protected manifests:** Lock reference geometry with `protect_scene_prims(lop_path, prim_paths, manifest_path=...)`. Subsequent `verify_scene_invariants` calls check exact prim fingerprints **and** scan the entire stage via `UsdGeom.BBoxCache` for volumetric/raycast intrusions introduced under unrelated prim paths.

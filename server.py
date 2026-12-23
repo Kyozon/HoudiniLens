@@ -90,7 +90,7 @@ except ImportError:
 print("HoudiniMCPRender module loaded successfully.")
 
 EXTENSION_NAME = "HoudiniLens"
-EXTENSION_VERSION = (3, 2, 0)
+EXTENSION_VERSION = (3, 2, 1)
 EXTENSION_DESCRIPTION = "Live-GUI-only HoudiniLens MCP server for co-editing, validating, calibrating, Karma-inspecting, and reviewing interactive SideFX Houdini sessions (v3.2)"
 PROTOCOL_VERSION = 6
 
@@ -179,6 +179,11 @@ class HoudiniMCPServer(
         self._session_kind = "gui"
 
     def _on_hip_file_event(self, event_type=None):
+        try:
+            if hasattr(hou, "session"):
+                hou.session.houdinimcp_server = self
+        except Exception:
+            pass
         self._register_in_registry()
 
     @staticmethod
@@ -328,7 +333,7 @@ class HoudiniMCPServer(
                     self._hip_callback_registered = True
                 except Exception:
                     pass
-            print(f"HoudiniLens v3.2.0 server started on {self.host}:{self.port} (gui)")
+            print(f"HoudiniLens v3.2.1 server started on {self.host}:{self.port} (gui)")
         except Exception as e:
             print(f"Failed to start server: {str(e)}")
             self.stop()
@@ -2370,6 +2375,7 @@ class HoudiniMCPServer(
             "extension_version": list(EXTENSION_VERSION),
             "protocol_version": PROTOCOL_VERSION,
             "session_id": self._session_id,
+            "pid": os.getpid(),
             "graph_session_token": self._graph_session(),
             "session_kind": "gui",
             "execution_mode": "live_gui_only",

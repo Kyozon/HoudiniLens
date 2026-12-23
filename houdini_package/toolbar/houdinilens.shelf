@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <toolshelf name="houdinilens" label="HoudiniLens">
+    <memberTool name="houdinilens_start_reload"/>
+  </toolshelf>
+
+  <tool name="houdinilens_start_reload" label="Start / Reload HoudiniLens" icon="MISC_python">
+    <helpText><![CDATA[Start or hot-reload the HoudiniLens v3.2.1 live-GUI server in this Houdini window.]]></helpText>
+    <script scriptType="python"><![CDATA[
+import os
+import runpy
+from pathlib import Path
+
+root = os.getenv("HOUDINILENS_ROOT")
+if not root:
+    raise RuntimeError("HOUDINILENS_ROOT is not set; install the package via 'houdinilens install-package --houdini-version auto'.")
+launcher = Path(root) / "start_houdinilens_in_houdini.py"
+runpy.run_path(str(launcher), run_name="__main__")
+]]></script>
+  </tool>
+</shelfDocument>

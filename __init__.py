@@ -1,18 +1,40 @@
 import hou
 from .server import HoudiniMCPServer, _ensure_interactive_gui_session
 
-def start_server():
+_ACTIVE_SERVER = None
+
+def start_server(quiet_if_running=False):
+    global _ACTIVE_SERVER
     _ensure_interactive_gui_session(hou)
-    if not hasattr(hou.session, "houdinimcp_server") or hou.session.houdinimcp_server is None:
-        hou.session.houdinimcp_server = HoudiniMCPServer()
-        hou.session.houdinimcp_server.start()
-    else:
-        print("HoudiniLens server is already running.")
+    existing = _ACTIVE_SERVER or getattr(hou.session, "houdinimcp_server", None)
+    if existing is not None and getattr(existing, "running", False):
+        _ACTIVE_SERVER = existing
+        try:
+            hou.session.houdinimcp_server = existing
+        except Exception:
+            pass
+        if not quiet_if_running:
+            print("HoudiniLens server is already running.")
+        return existing
+    srv = HoudiniMCPServer()
+    srv.start()
+    _ACTIVE_SERVER = srv
+    try:
+        hou.session.houdinimcp_server = srv
+    except Exception:
+        pass
+    return srv
 
 def stop_server():
-    if hasattr(hou.session, "houdinimcp_server") and hou.session.houdinimcp_server:
-        hou.session.houdinimcp_server.stop()
-        hou.session.houdinimcp_server = None
+    global _ACTIVE_SERVER
+    existing = _ACTIVE_SERVER or getattr(hou.session, "houdinimcp_server", None)
+    if existing is not None:
+        existing.stop()
+        _ACTIVE_SERVER = None
+        try:
+            hou.session.houdinimcp_server = None
+        except Exception:
+            pass
     else:
         print("HoudiniLens server is not running.")
 

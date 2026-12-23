@@ -153,7 +153,7 @@ class McpV2ProtocolTests(unittest.TestCase):
             bridge._reset_connections()
             caps = bridge.get_session_capabilities(None)
             self.assertEqual(caps["status"], "success")
-            self.assertEqual(caps["result"]["extension_version"], [3, 2, 0])
+            self.assertEqual(caps["result"]["extension_version"], [3, 2, 1])
             self.assertEqual(caps["result"]["protocol_version"], 6)
             self.assertEqual(caps["result"]["session_kind"], "gui")
             self.assertEqual(caps["result"]["execution_mode"], "live_gui_only")

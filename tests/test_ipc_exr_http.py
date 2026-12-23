@@ -106,11 +106,15 @@ class IpcExrHttpTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 hr = await client.get("/health")
                 self.assertEqual(hr.status_code, 200)
-                self.assertEqual(hr.json()["version"], "3.2.0")
-                self.assertEqual(hr.json()["protocol_version"], 6)
+                hjson = hr.json()
+                self.assertEqual(hjson["version"], "3.2.1")
+                self.assertEqual(hjson["protocol_version"], 6)
+                self.assertIn("live_gui_session_count", hjson)
+                self.assertIn("latched_session", hjson)
+                self.assertIn("active_target", hjson)
 
                 init_r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-                self.assertEqual(init_r.json()["result"]["serverInfo"]["version"], "3.2.0")
+                self.assertEqual(init_r.json()["result"]["serverInfo"]["version"], "3.2.1")
 
                 tools_r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 tool_names = {t["name"] for t in tools_r.json()["result"]["tools"]}

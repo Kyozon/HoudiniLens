@@ -2,9 +2,12 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from houdinilens_cli import (
     build_doctor_report,
+    discover_houdini_pref_dirs,
+    ensure_packages_installed,
     generate_client_config,
     install_package,
     main as cli_main,
@@ -14,8 +17,9 @@ from houdinilens_cli import (
 class CliTests(unittest.TestCase):
     def test_doctor_report_fields(self):
         report = build_doctor_report(port=19877)
-        self.assertEqual(report["houdinilens_version"], "3.2.0")
+        self.assertEqual(report["houdinilens_version"], "3.2.1")
         self.assertTrue(report["mcp_package_installed"])
+        self.assertIn("installed_packages", report)
         self.assertIn("hardware", report)
         self.assertIn("command_port_listening", report)
 
@@ -39,7 +43,42 @@ class CliTests(unittest.TestCase):
             self.assertNotIn({"HOUDINILENS_AUTOSTART": "1"}, disabled_data["env"])
 
             removed = install_package(pref_dir=tmp, uninstall=True)
+            self.assertTrue(removed["existed"])
             self.assertFalse(os.path.exists(removed["target"]))
+
+    def test_discover_and_ensure_packages_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "Library" / "Preferences" / "houdini" / "22.0").mkdir(parents=True)
+            (home / "houdini21.0").mkdir(parents=True)
+            (home / "houdini18.5").mkdir(parents=True)  # Too old (< 19.5), ignored.
+
+            dirs = discover_houdini_pref_dirs(base_home=home)
+            self.assertEqual(
+                dirs,
+                [
+                    home / "Library" / "Preferences" / "houdini" / "22.0",
+                    home / "houdini21.0",
+                ],
+            )
+
+            installed = ensure_packages_installed(autostart=True, port=9877, base_home=home)
+            self.assertEqual(len(installed), 2)
+            for item in installed:
+                self.assertTrue(os.path.isfile(item["target"]))
+
+            # CLI auto mode honors HOUDINI_USER_PREF_DIR cleanly without touching real ~.
+            pref_override = home / "override_pref"
+            prev_env = os.environ.get("HOUDINI_USER_PREF_DIR")
+            os.environ["HOUDINI_USER_PREF_DIR"] = str(pref_override)
+            try:
+                self.assertEqual(cli_main(["install-package", "--houdini-version", "auto"]), 0)
+                self.assertTrue((pref_override / "packages" / "HoudiniLens.json").is_file())
+            finally:
+                if prev_env is None:
+                    os.environ.pop("HOUDINI_USER_PREF_DIR", None)
+                else:
+                    os.environ["HOUDINI_USER_PREF_DIR"] = prev_env
 
     def test_generate_config_all_clients(self):
         default_cc = generate_client_config("claude-code")

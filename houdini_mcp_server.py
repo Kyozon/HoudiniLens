@@ -43,7 +43,8 @@ from houdinilens_contracts import failure, normalize_response, success
 from houdinilens_tool_models import GraphOperation
 from houdinilens_transport import JsonStreamDecoder, encode_frame
 from houdinilens_hardware import detect_hardware_profile
-from houdinilens_sessions import SessionRegistry, pid_is_alive
+from houdinilens_sessions import SessionRegistry, _probe_tcp, pid_is_alive
+from houdinilens_workers import send_framed_rpc
 from houdinilens_docs import list_doc_topics, search_houdini_docs as _local_search_docs
 from houdinilens_vision import (
     compare_images as _local_compare_images,
@@ -594,6 +595,52 @@ def _reset_connections() -> None:
         _job_status_connection = None
 
 
+def _normalize_loopback_host(host: Any) -> str:
+    h = str(host or "localhost").strip().lower()
+    if h in {"localhost", "127.0.0.1", "0.0.0.0", ""}:
+        return "127.0.0.1"
+    return h
+
+
+def _probe_unregistered_gui_ports(ports: tuple[int, ...] = (9877, 9879, 9881, 9883)) -> List[Dict[str, Any]]:
+    """Probe default loopback HoudiniLens ports and register any live GUI instances missing from the registry."""
+    discovered: List[Dict[str, Any]] = []
+    for port in ports:
+        if not _probe_tcp("127.0.0.1", port, timeout=0.05):
+            continue
+        try:
+            resp = send_framed_rpc("127.0.0.1", port, "get_session_capabilities", {}, timeout=0.35)
+        except Exception:
+            continue
+        if resp.get("status") != "success":
+            continue
+        caps = resp.get("result") or {}
+        if caps.get("session_kind") != "gui":
+            continue
+        sid = str(caps.get("session_id") or f"discovered-{port}")
+        raw_pid = caps.get("pid")
+        pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else os.getpid()
+        hv = caps.get("houdini_version")
+        hv_str = ".".join(str(x) for x in hv) if isinstance(hv, (list, tuple)) else (str(hv) if hv else None)
+        proto = int(caps.get("protocol_version") or 6)
+        record = _session_registry.register_session(
+            host="127.0.0.1",
+            port=int(port),
+            status_port=int(port) + 1,
+            kind="gui",
+            session_id=sid,
+            pid=pid,
+            hip_file=str(caps.get("hip_file") or ""),
+            houdini_version=hv_str,
+            protocol_version=proto,
+            metadata={"extension_version": caps.get("extension_version"), "discovered_via": "port_scan"},
+        )
+        record["alive"] = True
+        record["reachable"] = True
+        discovered.append(record)
+    return discovered
+
+
 def _active_target() -> tuple[str, int, int]:
     global _selected_session
     if _selected_session is not None:
@@ -622,6 +669,8 @@ def _active_target() -> tuple[str, int, int]:
     try:
         sessions = _session_registry.list_sessions(prune_dead=True, probe_live=True)
         reachable = [s for s in sessions if s.get("reachable") is not False]
+        if not reachable and not env_port_raw and os.getenv("HOUDINILENS_DISABLE_PORT_SCAN") != "1":
+            reachable = _probe_unregistered_gui_ports()
         if reachable:
             chosen = None
             if env_port_raw:
@@ -638,6 +687,63 @@ def _active_target() -> tuple[str, int, int]:
 
     port = int(env_port_raw) if env_port_raw else 9877
     return env_host, port, port + 1
+
+
+def poll_and_latch_live_sessions(
+    prev_signature: Optional[tuple] = None,
+) -> tuple[Optional[tuple], Dict[str, Any]]:
+    """Refresh live GUI sessions, clear stale sockets, and log latch transitions."""
+    global _selected_session
+    sessions = _session_registry.list_sessions(prune_dead=True, probe_live=True)
+    reachable = [s for s in sessions if s.get("reachable") is not False]
+    if not reachable and os.getenv("HOUDINILENS_DISABLE_PORT_SCAN") != "1":
+        reachable = _probe_unregistered_gui_ports()
+
+    reachable_endpoints = {
+        (_normalize_loopback_host(s.get("host")), int(s.get("port") or 0))
+        for s in reachable
+    }
+
+    if _selected_session is not None:
+        sel_ep = (_normalize_loopback_host(_selected_session.get("host")), int(_selected_session.get("port") or 0))
+        sel_pid = int(_selected_session.get("pid") or 0)
+        if (sel_pid > 0 and not pid_is_alive(sel_pid)) or (sel_ep not in reachable_endpoints):
+            _selected_session = None
+            _reset_connections()
+
+    if _houdini_connection is not None:
+        conn_ep = (_normalize_loopback_host(_houdini_connection.host), int(_houdini_connection.port))
+        if conn_ep not in reachable_endpoints:
+            _reset_connections()
+
+    latched = None
+    if _selected_session is not None:
+        latched = _selected_session
+    elif reachable:
+        latched = reachable[0]
+
+    sig: tuple = (
+        (latched.get("session_id"), int(latched.get("port") or 0), latched.get("hip_file") or "")
+        if latched is not None
+        else ("none",)
+    )
+    if sig != prev_signature:
+        if latched is None:
+            logger.info("HoudiniLens v3.2.1 waiting for a live Houdini GUI session...")
+        else:
+            logger.info(
+                "HoudiniLens latched onto Houdini GUI session=%s pid=%s (%s:%s) hip=%s",
+                latched.get("session_id"),
+                latched.get("pid"),
+                latched.get("host"),
+                latched.get("port"),
+                latched.get("hip_file") or "(untitled)",
+            )
+    return sig, {
+        "live_gui_session_count": len(reachable),
+        "latched_session": latched,
+        "sessions": reachable,
+    }
 
 
 def get_houdini_connection() -> HoudiniConnection:
@@ -761,8 +867,9 @@ _ENABLE_OPUS = bool(
 mcp = FastMCP(
     "HoudiniLens",
     instructions=(
-        "HoudiniLens v3.2.0 Live-GUI-Only MCP for SideFX Houdini. "
-        "Always latch onto the artist's running interactive SideFX Houdini GUI session — never spawn headless hython daemons. "
+        "HoudiniLens v3.2.1 Live-GUI-Only MCP for SideFX Houdini. "
+        "Always latch passively onto the artist's running interactive SideFX Houdini GUI session — never spawn headless hython daemons "
+        "and never take control of the user's desktop, mouse, keyboard, or Python Shell. "
         "Read get_session_capabilities, list_sessions, and get_hardware_profile first, then inspect_network(detail='summary'|'standard', output_format='compact_text') "
         "or trace_dependencies before editing. Discover node types/docs with list_node_types, get_node_type_schema, and search_houdini_docs. "
         "Use apply_graph_patch (supports nested subnets, expressions, ramps, multiparms, named ports, delete, colors, boxes, notes) "
@@ -797,7 +904,7 @@ if hasattr(mcp, "_setup_handlers"):
 @asynccontextmanager
 async def server_lifespan(app: FastMCP):
     """Startup/shutdown logic. Called automatically by fastmcp."""
-    logger.info("HoudiniLens v3.2.0 MCP bridge starting up (stdio, mode=%s, live_gui_only).", _TOOL_MODE)
+    logger.info("HoudiniLens v3.2.1 MCP bridge starting up (stdio, mode=%s, live_gui_only).", _TOOL_MODE)
     yield {}
     logger.info("HoudiniLens MCP bridge shutting down.")
     _reset_connections()
@@ -813,33 +920,50 @@ def _send_houdini(
     status_channel: bool = False,
     timeout: float = None,
 ) -> dict:
-    """Forward a typed command and preserve one structured result/error contract."""
-    try:
-        conn = get_job_status_connection() if status_channel else get_houdini_connection()
-        if timeout is not None:
-            response = conn.send_command(cmd_type, params or {}, timeout=timeout)
-        else:
-            response = conn.send_command(cmd_type, params or {})
-        return normalize_response(response, origin=f"houdini.{cmd_type}")
-    except ConnectionError as e:
-        return failure(
-            "connection_failed",
-            str(e),
-            origin="mcp.bridge.connection",
-            retryable=True,
-            suggestion=(
-                "Open SideFX Houdini GUI with HoudiniLens running, or run list_sessions(probe_live=True) "
-                "and select_session(hip_file=...) to latch onto the active window."
-            ),
-        )
-    except Exception as e:
-        logger.error(f"Unexpected error forwarding {cmd_type}: {str(e)}", exc_info=True)
-        return failure(
-            "bridge_error",
-            str(e),
-            origin=f"mcp.bridge.{cmd_type}",
-            details={"exception_type": type(e).__name__},
-        )
+    """Forward a typed command and transparently re-latch once on non-mutating stale-socket failures."""
+    is_mutation = cmd_type in HoudiniConnection.MUTATING_COMMANDS
+    max_attempts = 1 if is_mutation else 2
+    for attempt in range(max_attempts):
+        try:
+            conn = get_job_status_connection() if status_channel else get_houdini_connection()
+            if timeout is not None:
+                response = conn.send_command(cmd_type, params or {}, timeout=timeout)
+            else:
+                response = conn.send_command(cmd_type, params or {})
+            if (
+                not is_mutation
+                and attempt + 1 < max_attempts
+                and isinstance(response, dict)
+                and response.get("status") == "error"
+                and (response.get("error") or {}).get("code") in {"transport_failed", "connection_failed"}
+            ):
+                logger.info("Transient connection drop on read '%s'; re-latching and retrying once.", cmd_type)
+                _reset_connections()
+                continue
+            return normalize_response(response, origin=f"houdini.{cmd_type}")
+        except ConnectionError as e:
+            if not is_mutation and attempt + 1 < max_attempts:
+                logger.info("Connection error on read '%s'; re-latching and retrying once.", cmd_type)
+                _reset_connections()
+                continue
+            return failure(
+                "connection_failed",
+                str(e),
+                origin="mcp.bridge.connection",
+                retryable=True,
+                suggestion=(
+                    "Open SideFX Houdini GUI with HoudiniLens running (uiready.py autostart), or run "
+                    "list_sessions(probe_live=True) and select_session(hip_file=...) to latch onto the active window."
+                ),
+            )
+        except Exception as e:
+            logger.error(f"Unexpected error forwarding {cmd_type}: {str(e)}", exc_info=True)
+            return failure(
+                "bridge_error",
+                str(e),
+                origin=f"mcp.bridge.{cmd_type}",
+                details={"exception_type": type(e).__name__},
+            )
 
 
 def _image_tool_result(envelope: dict):
@@ -3606,21 +3730,54 @@ def apply_tool_mode(mode: str = "full", *, enable_opus: Optional[bool] = None) -
 apply_tool_mode(_TOOL_MODE, enable_opus=_ENABLE_OPUS)
 
 
-def build_http_asgi_app():
-    """Build a native Streamable HTTP + SSE ASGI router over Starlette (mcp==1.4.1 compatible)."""
+def build_http_asgi_app(poll_interval_s: float = 2.0):
+    """Build a native Streamable HTTP + SSE ASGI router over Starlette with auto-latch watcher."""
     from starlette.applications import Starlette
     from starlette.requests import Request
     from starlette.responses import JSONResponse, StreamingResponse
     from starlette.routing import Route
 
+    @asynccontextmanager
+    async def _http_lifespan(_app: Starlette):
+        stop_event = asyncio.Event()
+
+        async def _watch_loop():
+            prev_sig = None
+            while not stop_event.is_set():
+                try:
+                    prev_sig, _ = await asyncio.to_thread(poll_and_latch_live_sessions, prev_sig)
+                except Exception as exc:
+                    logger.debug("Live session watcher error: %s", exc)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=max(0.25, float(poll_interval_s)))
+                except asyncio.TimeoutError:
+                    continue
+
+        task = asyncio.create_task(_watch_loop())
+        try:
+            yield
+        finally:
+            stop_event.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            _reset_connections()
+
     async def health(_request: Request):
+        _, latch_status = await asyncio.to_thread(poll_and_latch_live_sessions)
+        host, port, status_port = _active_target()
         return JSONResponse({
             "status": "ok",
             "name": "HoudiniLens",
-            "version": "3.2.0",
+            "version": "3.2.1",
             "protocol_version": 6,
             "tool_mode": _TOOL_MODE,
             "exposed_tool_count": len(mcp._tool_manager.list_tools()),
+            "live_gui_session_count": latch_status["live_gui_session_count"],
+            "latched_session": latch_status["latched_session"],
+            "active_target": {"host": host, "port": port, "status_port": status_port},
         })
 
     async def events_sse(_request: Request):
@@ -3646,7 +3803,7 @@ def build_http_asgi_app():
                 result = {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "HoudiniLens", "version": "3.2.0"},
+                    "serverInfo": {"name": "HoudiniLens", "version": "3.2.1"},
                 }
             elif method == "ping":
                 result = {}
@@ -3697,17 +3854,20 @@ def build_http_asgi_app():
                 status_code=200,
             )
 
-    return Starlette(routes=[
-        Route("/health", health, methods=["GET"]),
-        Route("/events", events_sse, methods=["GET"]),
-        Route("/mcp", mcp_jsonrpc, methods=["POST"]),
-    ])
+    return Starlette(
+        routes=[
+            Route("/health", health, methods=["GET"]),
+            Route("/events", events_sse, methods=["GET"]),
+            Route("/mcp", mcp_jsonrpc, methods=["POST"]),
+        ],
+        lifespan=_http_lifespan,
+    )
 
 
 def main(argv: Optional[List[str]] = None):
     """Run the MCP server on stdio, SSE, or native Streamable HTTP."""
     import argparse
-    parser = argparse.ArgumentParser(description="HoudiniLens v3.2.0 Live-GUI MCP bridge")
+    parser = argparse.ArgumentParser(description="HoudiniLens v3.2.1 Live-GUI MCP bridge")
     parser.add_argument("--transport", default=os.getenv("HOUDINILENS_TRANSPORT", "stdio"), choices=["stdio", "sse", "streamable-http"])
     parser.add_argument("--http-host", default=os.getenv("HOUDINILENS_HTTP_HOST", "127.0.0.1"))
     parser.add_argument("--http-port", type=int, default=int(os.getenv("HOUDINILENS_HTTP_PORT", "8765")))
@@ -3716,7 +3876,7 @@ def main(argv: Optional[List[str]] = None):
     if not _ENABLE_OPUS:
         logger.info("OPUS tools disabled (set HOUDINILENS_ENABLE_OPUS=1 or configure RapidAPI in urls.env to enable).")
     logger.info(
-        "HoudiniLens v3.2.0 starting (transport=%s, tool_mode=%s, %d tools exposed, live_gui_only).",
+        "HoudiniLens v3.2.1 starting (transport=%s, tool_mode=%s, %d tools exposed, live_gui_only).",
         args.transport,
         _TOOL_MODE,
         len(mcp._tool_manager.list_tools()),

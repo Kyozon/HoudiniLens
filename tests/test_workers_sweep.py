@@ -212,8 +212,9 @@ class WorkersAndSweepTests(unittest.TestCase):
         self.runners.append(runner)
         resp = send_framed_rpc("127.0.0.1", srv.port, "get_session_capabilities", {})
         self.assertEqual(resp["status"], "success")
-        self.assertEqual(resp["result"]["extension_version"], [3, 2, 0])
+        self.assertEqual(resp["result"]["extension_version"], [3, 2, 1])
         self.assertEqual(resp["result"]["protocol_version"], 6)
+        self.assertEqual(resp["result"]["pid"], os.getpid())
         self.assertEqual(resp["result"]["execution_mode"], "live_gui_only")
         self.assertFalse(resp["result"]["headless_supported"])
 
@@ -396,6 +397,139 @@ class WorkersAndSweepTests(unittest.TestCase):
         self.assertIsInstance(res[1], Image)
         self.assertTrue(res[1].data.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(mock.state["parms"]["seed"], 7)
+
+    def test_poll_and_latch_discovers_unregistered_port_and_drops_exited_socket(self):
+        mod = load_server_module()
+        port = _free_port_pair()
+        srv = mod.HoudiniMCPServer(host="127.0.0.1", port=port, session_id="unreg-gui")
+        srv._session_registry = SessionRegistry(runtime_dir=os.path.join(self.tmp.name, "other"))
+        runner = SocketLoopServerRunner(srv, poll_interval=0.01)
+        runner.start_in_thread()
+        self.runners.append(runner)
+        try:
+            # Verify empty registry discovers the running GUI server on its port.
+            self.assertEqual(self.registry.list_sessions(), [])
+            discovered = bridge._probe_unregistered_gui_ports(ports=(port,))
+            self.assertEqual(len(discovered), 1)
+            self.assertEqual(discovered[0]["session_id"], "unreg-gui")
+            self.assertEqual(discovered[0]["pid"], os.getpid())
+            self.assertEqual(discovered[0]["port"], port)
+
+            sig, status = bridge.poll_and_latch_live_sessions()
+            self.assertEqual(status["live_gui_session_count"], 1)
+            self.assertEqual(status["latched_session"]["session_id"], "unreg-gui")
+            self.assertEqual(sig[0], "unreg-gui")
+
+            # Seed a cached connection to that port, stop the server, and verify poll clears it.
+            conn = bridge.get_houdini_connection()
+            self.assertIsNotNone(conn)
+            runner.stop()
+            prev_disable = os.environ.get("HOUDINILENS_DISABLE_PORT_SCAN")
+            os.environ["HOUDINILENS_DISABLE_PORT_SCAN"] = "1"
+            try:
+                sig_after, status_after = bridge.poll_and_latch_live_sessions(sig)
+                self.assertEqual(status_after["live_gui_session_count"], 0)
+                self.assertIsNone(status_after["latched_session"])
+                self.assertEqual(sig_after, ("none",))
+                self.assertIsNone(bridge._houdini_connection)
+            finally:
+                if prev_disable is None:
+                    os.environ.pop("HOUDINILENS_DISABLE_PORT_SCAN", None)
+                else:
+                    os.environ["HOUDINILENS_DISABLE_PORT_SCAN"] = prev_disable
+        finally:
+            runner.stop()
+
+    def test_non_mutating_read_relatches_transparently_after_stale_socket(self):
+        orig_get_conn = bridge.get_houdini_connection
+        calls = []
+
+        class _FlakyConn:
+            def __init__(self, fail_first):
+                self.fail_first = fail_first
+
+            def send_command(self, cmd_type, params, timeout=None):
+                calls.append(cmd_type)
+                if self.fail_first:
+                    return {"status": "error", "error": {"code": "transport_failed", "message": "stale socket"}}
+                return {"status": "success", "result": {"recovered": True}}
+
+        seq = [_FlakyConn(True), _FlakyConn(False)]
+        bridge.get_houdini_connection = lambda: seq.pop(0)
+        try:
+            read_resp = bridge._send_houdini("get_session_capabilities", {})
+            self.assertEqual(read_resp["status"], "success")
+            self.assertTrue(read_resp["result"]["recovered"])
+            self.assertEqual(calls, ["get_session_capabilities", "get_session_capabilities"])
+
+            calls.clear()
+            seq[:] = [_FlakyConn(True), _FlakyConn(False)]
+            mut_resp = bridge._send_houdini("create_node", {"node_type": "null", "parent_path": "/obj"})
+            self.assertEqual(mut_resp["status"], "error")
+            self.assertEqual(mut_resp["error"]["code"], "transport_failed")
+            self.assertEqual(calls, ["create_node"])
+        finally:
+            bridge.get_houdini_connection = orig_get_conn
+
+    def test_uiready_bootstrap_idempotent_and_hip_event_restores_hou_session(self):
+        import importlib.util
+
+        repo_root = os.path.dirname(os.path.dirname(__file__))
+        bootstrap_path = os.path.join(repo_root, "houdini_package", "houdinilens_bootstrap.py")
+        spec = importlib.util.spec_from_file_location("test_hl_bootstrap", bootstrap_path)
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+
+        started_calls = []
+        fake_pkg = types.SimpleNamespace(
+            start_server=lambda quiet_if_running=False: started_calls.append(quiet_if_running)
+        )
+        ui_state = {"available": False}
+        fake_hou = types.SimpleNamespace(isUIAvailable=lambda: ui_state["available"])
+        prev_hou = sys.modules.get("hou")
+        prev_pkg = sys.modules.get("HoudiniLens")
+        prev_auto = os.environ.get("HOUDINILENS_AUTOSTART")
+        sys.modules["hou"] = fake_hou
+        sys.modules["HoudiniLens"] = fake_pkg
+        os.environ["HOUDINILENS_AUTOSTART"] = "1"
+        try:
+            # Non-UI (hython) must skip autostart.
+            self.assertFalse(bootstrap.autostart_if_enabled())
+            self.assertEqual(started_calls, [])
+
+            # Interactive GUI runs start_server(quiet_if_running=True).
+            ui_state["available"] = True
+            self.assertTrue(bootstrap.autostart_if_enabled())
+            self.assertTrue(bootstrap.autostart_if_enabled())
+            self.assertEqual(started_calls, [True, True])
+        finally:
+            if prev_hou is None:
+                sys.modules.pop("hou", None)
+            else:
+                sys.modules["hou"] = prev_hou
+            if prev_pkg is None:
+                sys.modules.pop("HoudiniLens", None)
+            else:
+                sys.modules["HoudiniLens"] = prev_pkg
+            if prev_auto is None:
+                os.environ.pop("HOUDINILENS_AUTOSTART", None)
+            else:
+                os.environ["HOUDINILENS_AUTOSTART"] = prev_auto
+
+        # Confirm _on_hip_file_event restores hou.session.houdinimcp_server after File->Open reset.
+        mod = load_server_module()
+        srv = mod.HoudiniMCPServer()
+        srv._session_registry = self.registry
+        orig_session = getattr(mod.hou, "session", None)
+        mod.hou.session = types.SimpleNamespace(houdinimcp_server=None)
+        try:
+            srv._on_hip_file_event("AfterLoad")
+            self.assertIs(mod.hou.session.houdinimcp_server, srv)
+        finally:
+            if orig_session is None:
+                delattr(mod.hou, "session")
+            else:
+                mod.hou.session = orig_session
 
 
 if __name__ == "__main__":

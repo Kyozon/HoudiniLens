@@ -1,10 +1,10 @@
-# HoudiniLens v3.2.0 — Agent Operating Playbook
+# HoudiniLens v3.2.1 — Agent Operating Playbook
 
-This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.2.0** (protocol version **6**) safely and efficiently. Keep all workflows grounded exclusively in the **artist's running interactive SideFX Houdini GUI session** — headless `hython` daemons are removed in v3.2.0 to prevent split-brain `.hip` file conflicts.
+This playbook defines how an autonomous scene-building agent should upgrade to, connect to, and operate **HoudiniLens v3.2.1** (protocol version **6**) safely and efficiently. Keep all workflows grounded exclusively in the **artist's running interactive SideFX Houdini GUI session** — headless `hython` daemons are removed, and agents must **never take control of the user's desktop, mouse, keyboard, or Houdini Python Shell**.
 
 ---
 
-## 1. One-Time Upgrade (`v3.0/v3.1` -> `v3.2.0`) & Live-GUI Connection Setup
+## 1. One-Time Upgrade (`v3.0–v3.2.0` -> `v3.2.1`) & Zero-Touch Standalone Setup
 
 ### 1.1 Stop any legacy headless `hython` daemon, pull, and sync
 ```bash
@@ -16,40 +16,38 @@ git pull origin main
 uv sync
 uv run houdinilens sessions --prune
 uv run houdinilens doctor --json
-uv run houdinilens-cv-worker --self-test
 ```
 
 Confirm:
-- `houdinilens_version` is `"3.2.0"`.
+- `houdinilens_version` is `"3.2.1"`.
 - `mcp_package_installed` is `true`.
-- Inspect `hardware.houdini_binaries` (`hfs`, `hython`, `husk`, `hoiiotool`) and `hardware.budget_gui_active` (`recommended_bg_render_threads`, `recommended_karma_engine`).
+- Inspect `installed_packages`, `hardware.houdini_binaries` (`hfs`, `hython`, `husk`, `hoiiotool`), and `hardware.budget_gui_active` (`recommended_bg_render_threads`, `recommended_karma_engine`).
 
-### 1.2 Install GUI autostart and hot-reload inside the artist's open Houdini window
-- **Autostart package (enabled by default in v3.2.0):**
-  ```bash
-  uv run houdinilens install-package --houdini-version 22.0
-  ```
-- **Already-open Houdini GUI window:** Run `start_houdinilens_in_houdini.py` via the HoudiniLens shelf tool to hot-reload `v3.2.0` in-place. Existing `_protected_manifests`, `_live_events`, `_live_event_cursor`, idempotency ledgers, and completed job snapshots are preserved across reload.
-- **Multiple GUI windows:** Each window auto-steps its listening port pair (`9877`, `9879`, ...) and updates `~/.houdinilens/sessions` whenever a `.hip` file is opened or saved.
-- **Verify live handshake:** Call `get_session_capabilities()` and assert:
-  - `extension_version == [3, 2, 0]`
+### 1.2 Start the standalone auto-latching server (user runs once)
+```bash
+uv run houdinilens serve
+```
+This automatically installs the zero-clobber `uiready.py` autostart package into every discovered Houdini preference directory (`>= 19.5`), starts the MCP Streamable HTTP server at `http://127.0.0.1:8765/mcp` (health check: `http://127.0.0.1:8765/health`), and passively latches/re-latches onto any live interactive Houdini GUI window.
+
+- **First-time upgrade only:** Ask the artist to restart Houdini once (or click the optional **HoudiniLens → Start / Reload HoudiniLens** shelf button themselves) so `pythonX.Ylibs/uiready.py` loads. **Do NOT automate the artist's desktop or type scripts into Houdini's Python Shell.**
+- **Verify live status:** Poll `GET http://127.0.0.1:8765/health` (expect `version == "3.2.1"`, `live_gui_session_count >= 1`) and call `get_session_capabilities()`:
+  - `extension_version == [3, 2, 1]`
   - `protocol_version == 6`
   - `session_kind == "gui"`
   - `execution_mode == "live_gui_only"`
   - `headless_supported == false`
 
-### 1.3 Regenerate MCP config (auto-latching enabled)
-- **`stdio` (`compact` recommended — 27 core tools + on-demand discovery across all 108 non-OPUS / 114 total tools):**
+### 1.3 Configure your MCP client
+- **Recommended Streamable HTTP (`POST /mcp`, `GET /events`, `GET /health`):**
+  ```bash
+  uv run houdinilens generate-config --client claude-code --transport streamable-http --http-port 8765
+  ```
+- **Alternative `stdio` (`compact` keeps 27 core tools exposed; discover all 108 non-OPUS / 114 total tools on demand):**
   ```bash
   uv run houdinilens generate-config --client claude-code --tool-mode compact
   ```
   Default port `9877` is intentionally omitted so `houdini_mcp_server.py` auto-latches to the live GUI window recorded in `~/.houdinilens/sessions`. Use `select_session(hip_file="...")` if multiple Houdini GUI windows are open.
-- **Native Streamable HTTP + SSE (`POST /mcp`, `GET /events`, `GET /health`):**
-  ```bash
-  uv run python houdini_mcp_server.py --transport streamable-http --http-host 127.0.0.1 --http-port 8765
-  uv run houdinilens generate-config --client cursor --transport streamable-http --http-port 8765
-  ```
-- **Never run headless `hython` daemons against `.hip` files:** `houdinilens_workers.py` refuses CLI execution (exit code `2`), and `HoudiniMCPServer.start()` refuses non-UI sessions. Save edits directly in the live GUI via `manage_scene(action="save" | "save_incremental")`.
+- **Never run headless `hython` daemons against `.hip` files** and **never take over the user's desktop or Python Shell.** Save edits directly in the live GUI via `manage_scene(action="save" | "save_incremental")`.
 
 ---
 

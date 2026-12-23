@@ -1,6 +1,12 @@
 # HoudiniLens v3.2 Architecture
 
-HoudiniLens **v3.2.0** (protocol version **6**) transitions to a **pure live-GUI-latching** architecture (dropping headless `hython` daemons to eliminate split-brain `.hip` file conflicts), while preserving all 6 v3.0 architectural pillars and the Pass 9I district-scale production upgrades. It remains 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
+HoudiniLens **v3.2.1** (protocol version **6**) provides a **standalone auto-latching MCP server (`houdinilens serve`)** paired with a **pure live-GUI-latching** Houdini `uiready.py` plugin (dropping headless `hython` daemons to eliminate split-brain `.hip` file conflicts), while preserving all 6 v3.0 architectural pillars and the Pass 9I district-scale production upgrades. It remains 100% general-purpose (zero hardcoded project paths) and stdlib-clean.
+
+## What's New in v3.2.1 (Standalone Auto-Latching & Zero-Touch `uiready.py`)
+
+- **Post-UI `uiready.py` Autostart Package (`houdini_package/`):** Replaces `scripts/pythonrc.py` (which ran before Qt UI initialization) with `houdinilens_bootstrap.py` and shims under `python3.9libs`–`python3.13libs/uiready.py` and `scripts/python/uiready.py`, plus an optional `toolbar/houdinilens.shelf` button.
+- **Process-Lifetime `_ACTIVE_SERVER` Singleton (`__init__.py`, `server.py`):** Prevents `File -> Open` / `File -> New` resets of `hou.session` from orphaning the listener; `_on_hip_file_event` automatically re-attaches `hou.session.houdinimcp_server = self` and updates the session registry.
+- **Standalone Auto-Latching Server (`houdinilens serve`, `houdini_mcp_server.py`):** Automatically discovers Houdini preference directories (`>= 19.5`) and installs `packages/HoudiniLens.json` on startup, runs a 2s Starlette lifespan watcher (`poll_and_latch_live_sessions`), probes default loopback ports (`9877, 9879, 9881, 9883`) to recover unregistered GUI windows (using `pid` reported by `get_session_capabilities()`), enriches `GET /health` with `live_gui_session_count`, `latched_session`, and `active_target`, and transparently re-latches once on non-mutating stale-socket failures.
 
 ## What's New in v3.2.0 (Pure Live-GUI Latching)
 
